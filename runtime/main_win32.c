@@ -18,6 +18,7 @@
 #include "mem.h"
 #include "platform.h"
 #include "controls.h"
+#include "video.h"
 #include "resolution.h"
 #include "installer.h"
 
@@ -265,11 +266,20 @@ int main(int argc, char **argv) {
     SetUnhandledExceptionFilter(unhandled_seh_filter);
     ensure_install_cwd();
     apply_launch_args(argc, argv);
+    video_init();
     if (!platform_init(1280, 720, "Asphalt 6: Adrenaline HD")) {
         fprintf(stderr, "host: platform_init failed\n");
         return 1;
     }
-    resolution_init(platform_width(), platform_height());
+    int rw = platform_width(), rh = platform_height();
+    char env_w[32] = {0}, env_h[32] = {0};
+    int has_env_dim =
+        (GetEnvironmentVariableA("ASPHALT6_WIDTH", env_w, (DWORD)sizeof(env_w)) > 0 && env_w[0]) ||
+        (GetEnvironmentVariableA("ASPHALT6_HEIGHT", env_h, (DWORD)sizeof(env_h)) > 0 && env_h[0]);
+    if (!has_env_dim) {
+        video_get_render_size(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), &rw, &rh);
+    }
+    resolution_init(rw, rh);
     platform_set_design_size(resolution_width(), resolution_height());
 
     if (!installer_ensure_gamedata_gl()) {
@@ -353,7 +363,7 @@ int main(int argc, char **argv) {
     run_guest(&c, FN_GLGAME_INIT);
 
     /* 3. GameRenderer.nativeInit(env, obj, width, height, languageOrDeviceFlag=0) */
-    int w = platform_width(), h = platform_height();
+    int w = resolution_width(), h = resolution_height();
     memset(&c, 0, sizeof(c));
     c.r0 = env;
     c.r1 = 0x1218FF0u;

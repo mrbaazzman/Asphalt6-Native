@@ -28,6 +28,7 @@ RUNTIME = [
     ROOT / "runtime/java_bridge.c",
     ROOT / "runtime/platform_win32.c",
     ROOT / "runtime/controls.c",
+    ROOT / "runtime/video.c",
     ROOT / "runtime/gl_win32.c",
     ROOT / "runtime/overrides.c",
     ROOT / "runtime/thread_win32.c",
@@ -48,6 +49,7 @@ HEADERS = [
     ROOT / "runtime/resolution.h",
     ROOT / "runtime/platform.h",
     ROOT / "runtime/controls.h",
+    ROOT / "runtime/video.h",
     ROOT / "runtime/thread_win32.h",
     ROOT / "runtime/installer.h",
 ]

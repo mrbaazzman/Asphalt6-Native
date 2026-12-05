@@ -18,6 +18,7 @@
 #include "mem.h"
 #include "platform.h"
 #include "resolution.h"
+#include "video.h"
 
 typedef unsigned int GLenum;
 typedef unsigned int GLuint;
@@ -43,6 +44,27 @@ static int g_has_vp = 0;
 static int g_has_sc = 0;
 static int g_last_swap_pw = 0;
 static int g_last_swap_ph = 0;
+
+/* Track texture metadata for mipmap + anisotropic filtering on PC ANGLE */
+#define MAX_TRACKED_TEX 4096u
+typedef struct {
+    uint16_t w, h;
+    uint8_t  levels;
+    uint8_t  is_pot;
+    uint8_t  is_fbo;
+    uint8_t  can_gen_mip;
+    uint8_t  mip_generated;
+} TexMeta;
+
+static TexMeta  g_tex_meta[MAX_TRACKED_TEX];
+static GLuint   g_bound_tex2d[16];
+static uint32_t g_active_tex_unit = 0;
+static int      g_has_aniso_ext = 0;
+static GLfloat  g_hw_max_aniso = 1.0f;
+
+static int is_pow2_dim(int v) {
+    return v > 0 && (v & (v - 1)) == 0;
+}
 
 static void scale_rect_for_host(GLint *x, GLint *y, GLsizei *w, GLsizei *h) {
     if (g_bound_fbo != 0) return;
@@ -339,7 +361,6 @@ GL_NOP(glLoadIdentity)
 GL_U1(glClear)
 GL_U1(glEnable)
 GL_U1(glDisable)
-GL_U1(glActiveTexture)
 GL_U1(glCullFace)
 GL_U1(glFrontFace)
 GL_U1(glDepthFunc)
@@ -357,7 +378,6 @@ GL_U1(glGenerateMipmap)
 GL_U1(glBlendEquation)
 
 GL_U2(glBindBuffer)
-GL_U2(glBindTexture)
 GL_U2(glBindRenderbuffer)
 GL_U2(glBlendFunc)
 GL_U2(glAttachShader)
@@ -365,7 +385,6 @@ GL_U2(glPixelStorei)
 GL_U2(glHint)
 GL_U2(glUniform1i)
 
-GL_U3(glTexParameteri)
 GL_U3(glStencilFunc)
 GL_U3(glStencilOp)
 
@@ -387,7 +406,6 @@ GL_GENDEL(glGenTextures)
 GL_GENDEL(glGenFramebuffers)
 GL_GENDEL(glGenRenderbuffers)
 GL_GENDEL(glDeleteBuffers)
-GL_GENDEL(glDeleteTextures)
 GL_GENDEL(glDeleteFramebuffers)
 GL_GENDEL(glDeleteRenderbuffers)
 
@@ -403,6 +421,10 @@ GL_UNIFV(glUniform2iv)
 GL_UNIFV(glUniform3iv)
 GL_UNIFV(glUniform4iv)
 
+static PFN_void_u1  p_glActiveTexture = NULL;
+static PFN_void_u2  p_glBindTexture = NULL;
+static PFN_void_u3  p_glTexParameteri = NULL;
+static PFN_gendel   p_glDeleteTextures = NULL;
 static PFN_u_0      p_glGetError = NULL;
 static PFN_s_u1     p_glGetString = NULL;
 static PFN_getiv    p_glGetIntegerv = NULL;
@@ -556,7 +578,74 @@ static void glw_glDrawElements(Cpu *c, uint8_t *mem) {
 }
 
 static void glw_glFramebufferTexture2D(Cpu *c, uint8_t *mem) {
+    if (c->r2 == 0x0DE1u && c->r3 > 0 && c->r3 < MAX_TRACKED_TEX) {
+        g_tex_meta[c->r3].is_fbo = 1;
+    }
     if (p_glFramebufferTexture2D) p_glFramebufferTexture2D(c->r0, c->r1, c->r2, c->r3, (GLint)sp32(c, mem, 0));
+}
+
+static void apply_tex_aniso_if_needed(GLenum target) {
+    if (!g_has_aniso_ext || target != 0x0DE1u || !p_glTexParameterf) return;
+    GLuint tid = g_bound_tex2d[g_active_tex_unit];
+    if (tid > 0 && tid < MAX_TRACKED_TEX && g_tex_meta[tid].is_fbo) return;
+    int req = video_get_aniso();
+    GLfloat want = (req > 1) ? (GLfloat)req : 1.0f;
+    if (want > g_hw_max_aniso) want = g_hw_max_aniso;
+    p_glTexParameterf(0x0DE1u, 0x84FEu, want);
+}
+
+static void glw_glActiveTexture(Cpu *c, uint8_t *m) {
+    (void)m;
+    if (c->r0 >= 0x84C0u && c->r0 < 0x84D0u) {
+        g_active_tex_unit = c->r0 - 0x84C0u;
+    }
+    if (p_glActiveTexture) p_glActiveTexture(c->r0);
+}
+
+static void glw_glBindTexture(Cpu *c, uint8_t *m) {
+    (void)m;
+    if (c->r0 == 0x0DE1u) {
+        g_bound_tex2d[g_active_tex_unit] = c->r1;
+    }
+    if (p_glBindTexture) p_glBindTexture(c->r0, c->r1);
+}
+
+static void glw_glDeleteTextures(Cpu *c, uint8_t *m) {
+    if (c->r0 > 0 && c->r1 && guest_ok(c->r1, c->r0 * 4u)) {
+        const GLuint *ids = (const GLuint *)(m + c->r1);
+        for (GLsizei i = 0; i < (GLsizei)c->r0; i++) {
+            if (ids[i] > 0 && ids[i] < MAX_TRACKED_TEX) {
+                memset(&g_tex_meta[ids[i]], 0, sizeof(g_tex_meta[ids[i]]));
+            }
+        }
+        if (p_glDeleteTextures) p_glDeleteTextures((GLsizei)c->r0, (GLuint *)(m + c->r1));
+    }
+}
+
+static void glw_glTexParameteri(Cpu *c, uint8_t *m) {
+    (void)m;
+    GLenum target = c->r0;
+    GLenum pname = c->r1;
+    GLint  param = (GLint)c->r2;
+    if (target == 0x0DE1u) {
+        GLuint tid = g_bound_tex2d[g_active_tex_unit];
+        TexMeta *meta = (tid > 0 && tid < MAX_TRACKED_TEX) ? &g_tex_meta[tid] : NULL;
+        if (pname == 0x2801u /* GL_TEXTURE_MIN_FILTER */ && meta && !meta->is_fbo &&
+            meta->is_pot && meta->w >= 16 && meta->h >= 16) {
+            if (meta->levels <= 1 && !meta->mip_generated && meta->can_gen_mip && p_glGenerateMipmap) {
+                p_glGenerateMipmap(0x0DE1u);
+                meta->mip_generated = 1;
+            }
+            if ((param == 0x2601 || param == 0x2701 || param == 0x2702) &&
+                (meta->levels > 1 || meta->mip_generated)) {
+                param = 0x2703; /* GL_LINEAR_MIPMAP_LINEAR */
+            }
+        }
+        if (pname == 0x2801u || pname == 0x2800u) {
+            apply_tex_aniso_if_needed(target);
+        }
+    }
+    if (p_glTexParameteri) p_glTexParameteri(target, pname, (GLuint)param);
 }
 
 static void glw_glCreateShader(Cpu *c, uint8_t *m) { (void)m; c->r0 = p_glCreateShader ? p_glCreateShader(c->r0) : 0u; }
@@ -692,6 +781,26 @@ static void glw_glTexImage2D(Cpu *c, uint8_t *mem) {
                        (GLint)sp32(c, mem, 1), sp32(c, mem, 2), sp32(c, mem, 3),
                        px ? (const void *)(mem + px) : NULL);
     }
+    if (c->r0 == 0x0DE1u) {
+        GLuint tid = g_bound_tex2d[g_active_tex_unit];
+        if (tid > 0 && tid < MAX_TRACKED_TEX) {
+            TexMeta *meta = &g_tex_meta[tid];
+            GLint level = (GLint)c->r1;
+            int w = (int)c->r3, h = (int)sp32(c, mem, 0);
+            if (level == 0) {
+                meta->w = (w > 0 && w <= 65535) ? (uint16_t)w : 0;
+                meta->h = (h > 0 && h <= 65535) ? (uint16_t)h : 0;
+                meta->is_pot = (uint8_t)is_pow2_dim(w) && (uint8_t)is_pow2_dim(h);
+                meta->levels = 1;
+                meta->mip_generated = 0;
+                meta->can_gen_mip = (px != 0) ? 1u : 0u;
+                if (px == 0) meta->is_fbo = 1;
+                if (meta->can_gen_mip && !meta->is_fbo) apply_tex_aniso_if_needed(0x0DE1u);
+            } else if (meta->levels < 16) {
+                meta->levels++;
+            }
+        }
+    }
 }
 
 static void glw_glTexSubImage2D(Cpu *c, uint8_t *mem) {
@@ -728,12 +837,30 @@ static void glw_glCompressedTexImage2D(Cpu *c, uint8_t *mem) {
                 ifmt, w, h, level, sz);
     }
     uint8_t *rgba = decompress_compressed(ifmt, w, h, data, sz);
+    int was_decompressed = (rgba != NULL);
     if (rgba) {
         if (p_glTexImage2D) p_glTexImage2D(target, level, 0x1908, w, h, border, 0x1908u, 0x1401u, rgba);
         free(rgba);
-        return;
+    } else {
+        if (p_glCompressedTexImage2D) p_glCompressedTexImage2D(target, level, ifmt, w, h, border, sz, data);
     }
-    if (p_glCompressedTexImage2D) p_glCompressedTexImage2D(target, level, ifmt, w, h, border, sz, data);
+    if (target == 0x0DE1u) {
+        GLuint tid = g_bound_tex2d[g_active_tex_unit];
+        if (tid > 0 && tid < MAX_TRACKED_TEX) {
+            TexMeta *meta = &g_tex_meta[tid];
+            if (level == 0) {
+                meta->w = (w > 0 && w <= 65535) ? (uint16_t)w : 0;
+                meta->h = (h > 0 && h <= 65535) ? (uint16_t)h : 0;
+                meta->is_pot = (uint8_t)(is_pow2_dim(w) && is_pow2_dim(h));
+                meta->levels = 1;
+                meta->mip_generated = 0;
+                meta->can_gen_mip = (uint8_t)was_decompressed;
+                if (!meta->is_fbo) apply_tex_aniso_if_needed(0x0DE1u);
+            } else if (meta->levels < 16) {
+                meta->levels++;
+            }
+        }
+    }
 }
 
 static void glw_glCompressedTexSubImage2D(Cpu *c, uint8_t *mem) {
@@ -805,6 +932,18 @@ static void init_gl_procs(void) {
     for (size_t i = 0; i < n; i++) {
         if (k_gl_entries[i].proc_slot) {
             *k_gl_entries[i].proc_slot = resolve_gl_proc(k_gl_entries[i].name);
+        }
+    }
+    if (p_glGetString && p_glGetFloatv) {
+        const char *exts = (const char *)p_glGetString(0x1F03u);
+        if (exts && strstr(exts, "GL_EXT_texture_filter_anisotropic")) {
+            GLfloat max_a = 1.0f;
+            p_glGetFloatv(0x84FFu, &max_a);
+            if (max_a >= 2.0f) {
+                g_has_aniso_ext = 1;
+                g_hw_max_aniso = max_a;
+                fprintf(stderr, "gl: GL_EXT_texture_filter_anisotropic max=%.1fx\n", max_a);
+            }
         }
     }
 }

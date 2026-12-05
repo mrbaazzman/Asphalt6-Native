@@ -12,6 +12,7 @@
 
 #include "platform.h"
 #include "controls.h"
+#include "video.h"
 #include "installer.h"
 
 typedef void *EGLDisplay;
@@ -34,6 +35,8 @@ typedef unsigned int EGLBoolean;
 #define EGL_ALPHA_SIZE         0x3021
 #define EGL_DEPTH_SIZE         0x3025
 #define EGL_STENCIL_SIZE       0x3026
+#define EGL_SAMPLE_BUFFERS     0x3032
+#define EGL_SAMPLES            0x3031
 #define EGL_WIDTH              0x3057
 #define EGL_HEIGHT             0x3056
 #define EGL_CONTEXT_CLIENT_VERSION 0x3098
@@ -128,9 +131,9 @@ static void queue_pointer(int px, int py, int down) {
     }
 }
 
-static void toggle_fullscreen(void) {
+void platform_set_fullscreen(int fs) {
     if (!g_hwnd) return;
-    g_is_fullscreen = !g_is_fullscreen;
+    g_is_fullscreen = fs ? 1 : 0;
     int mon_w = GetSystemMetrics(SM_CXSCREEN);
     int mon_h = GetSystemMetrics(SM_CYSCREEN);
     if (g_is_fullscreen && mon_w > 0 && mon_h > 0) {
@@ -153,6 +156,16 @@ static void toggle_fullscreen(void) {
         g_width = cr.right;
         g_height = cr.bottom;
     }
+}
+
+int platform_is_fullscreen(void) {
+    return g_is_fullscreen;
+}
+
+static void toggle_fullscreen(void) {
+    platform_set_fullscreen(!g_is_fullscreen);
+    video_set_fullscreen(g_is_fullscreen);
+    video_save();
 }
 
 static LRESULT CALLBACK platform_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -332,7 +345,7 @@ int platform_init(int width, int height, const char *title) {
     int borderless_req = host_env_nonempty("ASPHALT6_BORDERLESS", buf, (DWORD)sizeof(buf));
     int mon_w = GetSystemMetrics(SM_CXSCREEN);
     int mon_h = GetSystemMetrics(SM_CYSCREEN);
-    int borderless = borderless_req || (!windowed_req && !has_w && !has_h);
+    int borderless = borderless_req || (!windowed_req && !has_w && !has_h && video_get_fullscreen());
     g_is_fullscreen = borderless;
     int want_w = host_dimension("ASPHALT6_WIDTH", borderless && mon_w > 0 ? mon_w : width);
     int want_h = host_dimension("ASPHALT6_HEIGHT", borderless && mon_h > 0 ? mon_h : height);
@@ -407,16 +420,42 @@ int platform_init(int width, int height, const char *title) {
     if (!g_display || !initialize(g_display, &major, &minor)) return 0;
     if (!bind_api(EGL_OPENGL_ES_API)) return 0;
 
-    const EGLint cfg_attr[] = {
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
-        EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
-        EGL_NONE
-    };
+    int want_msaa = video_get_msaa();
+    int msaa_tries[3] = { want_msaa, (want_msaa >= 4 ? 2 : 0), 0 };
+    int got_msaa = 0;
     EGLConfig cfg = NULL;
     EGLint ncfg = 0;
-    if (!choose_config(g_display, cfg_attr, &cfg, 1, &ncfg) || ncfg < 1) return 0;
+    for (int mi = 0; mi < 3; mi++) {
+        int samples = msaa_tries[mi];
+        if (mi > 0 && samples == msaa_tries[mi - 1]) continue;
+        if (samples > 0) {
+            const EGLint cfg_msaa[] = {
+                EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+                EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+                EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
+                EGL_SAMPLE_BUFFERS, 1, EGL_SAMPLES, samples,
+                EGL_NONE
+            };
+            if (choose_config(g_display, cfg_msaa, &cfg, 1, &ncfg) && ncfg >= 1) {
+                got_msaa = samples;
+                break;
+            }
+        } else {
+            const EGLint cfg_attr[] = {
+                EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+                EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+                EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
+                EGL_NONE
+            };
+            if (choose_config(g_display, cfg_attr, &cfg, 1, &ncfg) && ncfg >= 1) {
+                got_msaa = 0;
+                break;
+            }
+        }
+    }
+    if (ncfg < 1 || !cfg) return 0;
     g_surface = create_surface(g_display, cfg, g_hwnd, NULL);
     if (!g_surface) return 0;
     const EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
@@ -428,8 +467,8 @@ int platform_init(int width, int height, const char *title) {
         EGLint sw = 0, sh = 0;
         query_surface(g_display, g_surface, EGL_WIDTH, &sw);
         query_surface(g_display, g_surface, EGL_HEIGHT, &sh);
-        fprintf(stderr, "platform: EGL %d.%d surface %dx%d target=%.1fHz (vsync=%d)\n",
-                major, minor, (int)sw, (int)sh, g_target_fps, g_no_cap ? 0 : 1);
+        fprintf(stderr, "platform: EGL %d.%d surface %dx%d msaa=%dx target=%.1fHz (vsync=%d)\n",
+                major, minor, (int)sw, (int)sh, got_msaa, g_target_fps, g_no_cap ? 0 : 1);
     }
     QueryPerformanceFrequency(&g_qpc_freq);
     QueryPerformanceCounter(&g_last_frame_qpc);
