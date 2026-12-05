@@ -39,6 +39,8 @@ static GLuint g_bound_fbo = 0;
 static char *g_shader_src[256];
 static GLint g_last_vp[4] = { 0, 0, 0, 0 };
 static GLint g_last_sc[4] = { 0, 0, 0, 0 };
+static int g_has_vp = 0;
+static int g_has_sc = 0;
 static int g_last_swap_pw = 0;
 static int g_last_swap_ph = 0;
 
@@ -303,8 +305,10 @@ typedef void (__stdcall *PFN_ctexsub2d)(GLenum, GLint, GLint, GLint, GLsizei, GL
         if (g_bound_fbo == 0u) { \
             if (strcmp(#fn, "glViewport") == 0) { \
                 g_last_vp[0] = vx; g_last_vp[1] = vy; g_last_vp[2] = vw; g_last_vp[3] = vh; \
+                g_has_vp = 1; \
             } else if (strcmp(#fn, "glScissor") == 0) { \
                 g_last_sc[0] = vx; g_last_sc[1] = vy; g_last_sc[2] = vw; g_last_sc[3] = vh; \
+                g_has_sc = 1; \
             } \
         } \
         scale_rect_for_host(&vx, &vy, &vw, &vh); \
@@ -463,7 +467,16 @@ static void glw_glGetString(Cpu *c, uint8_t *mem) {
 }
 
 static void glw_glGetIntegerv(Cpu *c, uint8_t *mem) {
-    if (!p_glGetIntegerv || !c->r1 || !guest_ok(c->r1, 16)) return;
+    if (!c->r1 || !guest_ok(c->r1, 16)) return;
+    if (g_bound_fbo == 0u && (c->r0 == 0x0BA2u || c->r0 == 0x0C10u)) {
+        int dw = resolution_width(), dh = resolution_height();
+        GLint def_rect[4] = { 0, 0, dw, dh };
+        const GLint *rect = (c->r0 == 0x0BA2u) ? (g_has_vp ? g_last_vp : def_rect)
+                                               : (g_has_sc ? g_last_sc : def_rect);
+        for (int i = 0; i < 4; i++) w32(mem, c->r1 + (uint32_t)i * 4u, (uint32_t)rect[i]);
+        return;
+    }
+    if (!p_glGetIntegerv) return;
     GLint tmp[4] = {0, 0, 0, 0};
     p_glGetIntegerv(c->r0, tmp);
     int cnt = (c->r0 == 0x0BA2 || c->r0 == 0x0C10) ? 4 : (c->r0 == 0x0D3A ? 2 : 1);
@@ -471,17 +484,66 @@ static void glw_glGetIntegerv(Cpu *c, uint8_t *mem) {
 }
 
 static void glw_glGetFloatv(Cpu *c, uint8_t *mem) {
-    if (p_glGetFloatv && c->r1 && guest_ok(c->r1, 16)) {
+    if (!c->r1 || !guest_ok(c->r1, 16)) return;
+    if (g_bound_fbo == 0u && (c->r0 == 0x0BA2u || c->r0 == 0x0C10u)) {
+        int dw = resolution_width(), dh = resolution_height();
+        GLint def_rect[4] = { 0, 0, dw, dh };
+        const GLint *rect = (c->r0 == 0x0BA2u) ? (g_has_vp ? g_last_vp : def_rect)
+                                               : (g_has_sc ? g_last_sc : def_rect);
+        GLfloat ft[4] = { (GLfloat)rect[0], (GLfloat)rect[1], (GLfloat)rect[2], (GLfloat)rect[3] };
+        memcpy(mem + c->r1, ft, sizeof(ft));
+        return;
+    }
+    if (p_glGetFloatv) {
         GLfloat tmp[4] = {0};
         p_glGetFloatv(c->r0, tmp);
-        memcpy(mem + c->r1, tmp, 4);
+        int cnt = (c->r0 == 0x0BA2 || c->r0 == 0x0C10) ? 4 : (c->r0 == 0x0D3A ? 2 : 1);
+        memcpy(mem + c->r1, tmp, (size_t)cnt * sizeof(GLfloat));
     }
 }
 
 static void glw_glFlush(Cpu *c, uint8_t *m) { (void)c; (void)m; if (p_glFlush) p_glFlush(); }
 static void glw_glSampleCoverage(Cpu *c, uint8_t *m) { (void)m; if (p_glSampleCoverage) p_glSampleCoverage(f32(c->r0), (GLboolean)c->r1); }
 static void glw_glColorMask(Cpu *c, uint8_t *m) { (void)m; if (p_glColorMask) p_glColorMask((GLboolean)c->r0, (GLboolean)c->r1, (GLboolean)c->r2, (GLboolean)c->r3); }
-static void glw_glBindFramebuffer(Cpu *c, uint8_t *m) { (void)m; g_bound_fbo = c->r1; if (p_glBindFramebuffer) p_glBindFramebuffer(c->r0, c->r1); }
+static void sync_rect_state(int scaled) {
+    int dw = resolution_width(), dh = resolution_height();
+    if (p_glViewport) {
+        GLint vx = g_has_vp ? g_last_vp[0] : 0;
+        GLint vy = g_has_vp ? g_last_vp[1] : 0;
+        GLsizei vw = g_has_vp ? g_last_vp[2] : dw;
+        GLsizei vh = g_has_vp ? g_last_vp[3] : dh;
+        if (scaled) {
+            GLuint prev = g_bound_fbo;
+            g_bound_fbo = 0u;
+            scale_rect_for_host(&vx, &vy, &vw, &vh);
+            g_bound_fbo = prev;
+        }
+        p_glViewport(vx, vy, vw, vh);
+    }
+    if (p_glScissor) {
+        GLint sx = g_has_sc ? g_last_sc[0] : 0;
+        GLint sy = g_has_sc ? g_last_sc[1] : 0;
+        GLsizei sw = g_has_sc ? g_last_sc[2] : dw;
+        GLsizei sh = g_has_sc ? g_last_sc[3] : dh;
+        if (scaled) {
+            GLuint prev = g_bound_fbo;
+            g_bound_fbo = 0u;
+            scale_rect_for_host(&sx, &sy, &sw, &sh);
+            g_bound_fbo = prev;
+        }
+        p_glScissor(sx, sy, sw, sh);
+    }
+}
+
+static void glw_glBindFramebuffer(Cpu *c, uint8_t *m) {
+    (void)m;
+    GLuint prev_fbo = g_bound_fbo;
+    g_bound_fbo = c->r1;
+    if (p_glBindFramebuffer) p_glBindFramebuffer(c->r0, c->r1);
+    if ((prev_fbo == 0u) != (g_bound_fbo == 0u)) {
+        sync_rect_state(g_bound_fbo == 0u);
+    }
+}
 static void glw_glUniform1f(Cpu *c, uint8_t *m) { (void)m; if (p_glUniform1f) p_glUniform1f((GLint)c->r0, f32(c->r1)); }
 static void glw_glDrawArrays(Cpu *c, uint8_t *m) { (void)m; g_gl_draws++; if (p_glDrawArrays) p_glDrawArrays(c->r0, c->r1, c->r2); }
 static void glw_glTexParameterf(Cpu *c, uint8_t *m) { (void)m; if (p_glTexParameterf) p_glTexParameterf(c->r0, c->r1, f32(c->r2)); }
@@ -769,26 +831,9 @@ void gl_on_pre_swap(int pw, int ph) {
     if (pw != g_last_swap_pw || ph != g_last_swap_ph) {
         g_last_swap_pw = pw;
         g_last_swap_ph = ph;
-        GLuint prev_fbo = g_bound_fbo;
-        g_bound_fbo = 0u;
-        int dw = resolution_width(), dh = resolution_height();
-        if (p_glViewport) {
-            GLint vx = g_last_vp[2] > 0 ? g_last_vp[0] : 0;
-            GLint vy = g_last_vp[3] > 0 ? g_last_vp[1] : 0;
-            GLsizei vw = g_last_vp[2] > 0 ? g_last_vp[2] : dw;
-            GLsizei vh = g_last_vp[3] > 0 ? g_last_vp[3] : dh;
-            scale_rect_for_host(&vx, &vy, &vw, &vh);
-            p_glViewport(vx, vy, vw, vh);
+        if (g_bound_fbo == 0u) {
+            sync_rect_state(1);
         }
-        if (p_glScissor) {
-            GLint sx = g_last_sc[2] > 0 ? g_last_sc[0] : 0;
-            GLint sy = g_last_sc[3] > 0 ? g_last_sc[1] : 0;
-            GLsizei sw = g_last_sc[2] > 0 ? g_last_sc[2] : dw;
-            GLsizei sh = g_last_sc[3] > 0 ? g_last_sc[3] : dh;
-            scale_rect_for_host(&sx, &sy, &sw, &sh);
-            p_glScissor(sx, sy, sw, sh);
-        }
-        g_bound_fbo = prev_fbo;
     }
 }
 #endif /* _WIN32 */

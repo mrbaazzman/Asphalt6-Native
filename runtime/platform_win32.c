@@ -625,6 +625,7 @@ void platform_poll(void) {
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }
+    gl_on_pre_swap(g_width, g_height);
     poll_xinput();
 }
 
