@@ -530,6 +530,7 @@ void platform_shutdown(void) {
 }
 
 int platform_should_quit(void) { return g_quit; }
+void platform_request_quit(void) { g_quit = 1; }
 
 int platform_take_key(void) { int k = g_key; g_key = 0; return k; }
 

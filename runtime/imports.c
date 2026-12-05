@@ -1014,6 +1014,10 @@ static void import_dispatch(Cpu *c, uint8_t *mem, const char *n) {
         fprintf(stderr, "import: __assert FAILED at %s:%u expr='%s'\n", file, c->r1, expr);
         exit(3);
     }
+    if ((streq(n, "exit") || streq(n, "_exit")) && c->r0 == 0u) {
+        fprintf(stderr, "import: %s(0) -> clean exit\n", n);
+        exit(0);
+    }
     if (streq(n, "exit") || streq(n, "_exit") || streq(n, "abort") ||
         streq(n, "__stack_chk_fail")) {
         fprintf(stderr, "import: %s(r0=0x%08x) sp=0x%08x lr=0x%08x -> terminating\n",

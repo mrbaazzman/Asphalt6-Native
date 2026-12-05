@@ -24,5 +24,6 @@ int   platform_take_pointer(int *x, int *y, int *down);
 double platform_frame_dt(void);
 void   platform_set_fullscreen(int fs);
 int    platform_is_fullscreen(void);
+void   platform_request_quit(void);
 
 #endif /* ASPHALT6_PLATFORM_H */

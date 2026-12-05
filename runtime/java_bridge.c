@@ -15,6 +15,7 @@
 
 #include "cpu.h"
 #include "mem.h"
+#include "platform.h"
 
 #ifdef _WIN32
 static CRITICAL_SECTION g_jni_cs;
@@ -214,6 +215,19 @@ int java_bridge_dispatch(Cpu *c, uint8_t *mem, uint32_t target) {
     case 49: case 50: case 51: {
         const char *m = lookup_id(c->r2);
         (void)m;
+        c->r0 = 0;
+        return 1;
+    }
+    case 61:  /* CallVoidMethod */
+    case 62:  /* CallVoidMethodV */
+    case 63:  /* CallVoidMethodA */
+    case 141: /* CallStaticVoidMethod */
+    case 142: /* CallStaticVoidMethodV */
+    case 143: /* CallStaticVoidMethodA */ {
+        const char *m = lookup_id(c->r2);
+        if (strcmp(m, "Exit") == 0 || strcmp(m, "finish") == 0 || strcmp(m, "exitApplication") == 0) {
+            platform_request_quit();
+        }
         c->r0 = 0;
         return 1;
     }
