@@ -1,0 +1,33 @@
+#include <windows.h>
+
+1 ICON "asphalt6_icon.ico"
+1 RT_MANIFEST "asphalt6.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     3,7,0,0
+PRODUCTVERSION  3,7,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Asphalt 6 Native"
+            VALUE "FileDescription",  "Asphalt 6: Adrenaline HD (Native Windows x64)"
+            VALUE "FileVersion",      "3.7.0.0"
+            VALUE "InternalName",     "Asphalt6"
+            VALUE "LegalCopyright",   "Asphalt 6 Native Contributors"
+            VALUE "OriginalFilename", "Asphalt6.exe"
+            VALUE "ProductName",      "Asphalt 6: Adrenaline HD"
+            VALUE "ProductVersion",   "3.7.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

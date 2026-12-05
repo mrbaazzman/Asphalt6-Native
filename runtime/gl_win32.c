@@ -37,6 +37,10 @@ static uint32_t g_gl_texs = 0;
 static uint32_t g_gl_comp_texs = 0;
 static GLuint g_bound_fbo = 0;
 static char *g_shader_src[256];
+static GLint g_last_vp[4] = { 0, 0, 0, 0 };
+static GLint g_last_sc[4] = { 0, 0, 0, 0 };
+static int g_last_swap_pw = 0;
+static int g_last_swap_ph = 0;
 
 static void scale_rect_for_host(GLint *x, GLint *y, GLsizei *w, GLsizei *h) {
     if (g_bound_fbo != 0) return;
@@ -296,6 +300,13 @@ typedef void (__stdcall *PFN_ctexsub2d)(GLenum, GLint, GLint, GLint, GLsizei, GL
         (void)m; \
         GLint vx = (GLint)c->r0, vy = (GLint)c->r1; \
         GLsizei vw = (GLsizei)c->r2, vh = (GLsizei)c->r3; \
+        if (g_bound_fbo == 0u) { \
+            if (strcmp(#fn, "glViewport") == 0) { \
+                g_last_vp[0] = vx; g_last_vp[1] = vy; g_last_vp[2] = vw; g_last_vp[3] = vh; \
+            } else if (strcmp(#fn, "glScissor") == 0) { \
+                g_last_sc[0] = vx; g_last_sc[1] = vy; g_last_sc[2] = vw; g_last_sc[3] = vh; \
+            } \
+        } \
         scale_rect_for_host(&vx, &vy, &vw, &vh); \
         if (p_##fn) p_##fn(vx, vy, vw, vh); \
     }
@@ -750,5 +761,34 @@ int gl_bridge_call(Cpu *c, uint8_t *mem, const char *n) {
     if (!fn) return 0;
     fn(c, mem);
     return 1;
+}
+
+void gl_on_pre_swap(int pw, int ph) {
+    init_gl_procs();
+    if (pw <= 0 || ph <= 0) return;
+    if (pw != g_last_swap_pw || ph != g_last_swap_ph) {
+        g_last_swap_pw = pw;
+        g_last_swap_ph = ph;
+        GLuint prev_fbo = g_bound_fbo;
+        g_bound_fbo = 0u;
+        int dw = resolution_width(), dh = resolution_height();
+        if (p_glViewport) {
+            GLint vx = g_last_vp[2] > 0 ? g_last_vp[0] : 0;
+            GLint vy = g_last_vp[3] > 0 ? g_last_vp[1] : 0;
+            GLsizei vw = g_last_vp[2] > 0 ? g_last_vp[2] : dw;
+            GLsizei vh = g_last_vp[3] > 0 ? g_last_vp[3] : dh;
+            scale_rect_for_host(&vx, &vy, &vw, &vh);
+            p_glViewport(vx, vy, vw, vh);
+        }
+        if (p_glScissor) {
+            GLint sx = g_last_sc[2] > 0 ? g_last_sc[0] : 0;
+            GLint sy = g_last_sc[3] > 0 ? g_last_sc[1] : 0;
+            GLsizei sw = g_last_sc[2] > 0 ? g_last_sc[2] : dw;
+            GLsizei sh = g_last_sc[3] > 0 ? g_last_sc[3] : dh;
+            scale_rect_for_host(&sx, &sy, &sw, &sh);
+            p_glScissor(sx, sy, sw, sh);
+        }
+        g_bound_fbo = prev_fbo;
+    }
 }
 #endif /* _WIN32 */

@@ -8,26 +8,23 @@ Static ARMv7-A -> C11 -> MinGW-w64 x86-64 recompilation of **Asphalt 6: Adrenali
 
 - **No copyrighted game assets are included**: you must supply your own legal `Asphalt 6 HD 3.7.0.apk`.
 - `gamedata/` and `Asphalt 6 HD 3.7.0.apk` remain strictly unmodified read-only inputs.
-- Save data (`profile1.sav`, `profile1.bak`, `profileInit.sav`) is written to `%LOCALAPPDATA%\Asphalt6HD\userdata\` in standalone installs (or `build/userdata/` in dev builds).
+- Save data (`profile1.sav`, `profile1.bak`, `profileInit.sav`) is written to `userdata/` next to `Asphalt6.exe` in standalone installs (or `build/userdata/` in dev builds).
 
 ## Quick Start
 
-### Option A — Standalone Release Installer (Recommended — Zero Build Tools / Offline)
+### Option A — Standalone Release Installer (Recommended — AV-Free / Zero Build Tools)
 
-Download the single standalone **`Asphalt6_Setup.exe`** (`~26.8 MiB`) from GitHub Releases — no compiler, Python, ANGLE DLLs, or extra tools needed:
+Download the standalone **`Asphalt6_Installer.exe`** from GitHub Releases — no compiler, Python, ANGLE DLLs, or extra build tools needed:
 
-```powershell
-.\build\Asphalt6_Setup.exe
-```
+1. Run `Asphalt6_Installer.exe`.
+2. Select your **Asphalt 6 HD 3.7.0 APK** (`Asphalt 6 HD 3.7.0.apk`).
+3. Optionally select a pre-downloaded Gameloft **`gamedata`** folder (leave blank to download official data automatically in-game from Gameloft servers on first launch).
+4. Choose any base **Install Folder** (e.g., `C:\Games` -> installs into `C:\Games\Asphalt6`) and click **Install**.
+5. Launch **`Asphalt6.exe`** (or run `Asphalt6 - Debug Logs.lnk` inside the game folder to capture `asphalt6_debug.log`):
+   - Built with `.NET 4` `csc.exe` and an uncompressed `.rsrc` (`101 RCDATA`) payload (`tools/build_installer.py`), shipping a statically hardened portable `-march=x86-64` `Asphalt6.exe`, `guest.bin`, ANGLE DLLs, and APK resources extracted under `analysis/apk_extract/`.
+   - If `gamedata/` was not provided during setup, the in-game Gameloft Installer prompts to download & CRC-verify the official game data from Gameloft servers, then shows **`Touch OK and start playing!`**.
 
-1. Select your **Asphalt 6 HD 3.7.0 APK** (`Asphalt 6 HD 3.7.0.apk`).
-2. Choose any **Install Location** (e.g., `C:\Games\Asphalt 6 HD`).
-3. Click **Install** — completely offline (~2 seconds) on any Windows x86-64 PC (`-march=x86-64` portable binary):
-   - Relocates `libasphalt6.so` -> `guest.bin` in memory and bundles `guest.bin`, `res/raw/*`, `gi_*.png`, and ANGLE runtime DLLs inside `<InstallDir>\asphalt6_win.exe` (`A6PAK` trailer).
-   - Your install folder contains **only `asphalt6_win.exe`** (and `gamedata/` once copied manually or downloaded).
-4. Launch `asphalt6_win.exe`: if `gamedata/` isn't placed manually, the in-game Gameloft Installer prompts to download & CRC-verify the official game data from Gameloft servers, then shows **`Touch OK and start playing!`**.
-
-Release packaging command (maintainers): `python -u tools\pack_setup.py --jobs 8`. It also writes `build\Asphalt6-Native-<version>-Windows-x64.zip` (`Asphalt6_Setup.exe` with `recomplauncher.json` on top) for RecompLauncher: attach it to every release next to `Asphalt6_Setup.exe`.
+Installer & RecompLauncher build commands (maintainers): `python -u tools\build_installer.py` builds `build\installer\Asphalt6_Installer.exe`, and `python -u tools\pack_setup.py --jobs 8` builds `Asphalt6_Setup.exe` + `Asphalt6-Native-<version>-Windows-x64.zip`.
 
 ### Option B — Command-Line / Developer Build
 
@@ -69,7 +66,7 @@ Run the game:
 ## Runtime Environment Variables
 
 - `ASPHALT6_WIDTH`, `ASPHALT6_HEIGHT`: Override startup window size (default: native borderless fullscreen at desktop resolution, e.g., `1920x1080`).
-- `ASPHALT6_WINDOWED=1`: Start in a bordered `1280x720` window (or press `Alt+Enter` in-game to toggle fullscreen/windowed).
+- `ASPHALT6_WINDOWED=1`: Start in a bordered `1280x720` window (or press `F11` / `Alt+Enter` in-game to toggle fullscreen/windowed).
 - `ASPHALT6_BORDERLESS=1`: Force borderless fullscreen even when custom width/height are specified.
 - `ASPHALT6_ANGLE_DIR`: Directory containing ANGLE `libEGL.dll` / `libGLESv2.dll`.
 - `ASPHALT6_MAX_FRAMES`: Exit cleanly after N frames (headless/automation testing).

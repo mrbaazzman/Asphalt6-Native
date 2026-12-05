@@ -512,19 +512,65 @@ static uint32_t grealloc(uint32_t p, uint32_t n) {
     return result;
 }
 
-/* qsort support for guest comparator function */
-static __thread Cpu *g_qsort_cpu = NULL;
-static __thread uint32_t g_qsort_cmp = 0;
-static __thread uint32_t g_qsort_scratch_base = 0;
-static int guest_qsort_cmp(const void *a, const void *b) {
-    uint32_t ga = g_qsort_scratch_base + (uint32_t)((const uint8_t *)a - (g_mem + g_qsort_scratch_base));
-    uint32_t gb = g_qsort_scratch_base + (uint32_t)((const uint8_t *)b - (g_mem + g_qsort_scratch_base));
-    Cpu sub = *g_qsort_cpu;
-    sub.r0 = ga;
-    sub.r1 = gb;
+/* Thread-safe reentrant qsort helper without GCC emutls/__thread dependencies */
+typedef struct {
+    Cpu     *cpu;
+    uint8_t *mem;
+    uint32_t cmp_fn;
+} GuestQsortCtx;
+
+static void guest_swap_elem(uint8_t *a, uint8_t *b, uint32_t size) {
+    uint8_t tmp[64];
+    while (size > 0u) {
+        uint32_t n = size > (uint32_t)sizeof(tmp) ? (uint32_t)sizeof(tmp) : size;
+        memcpy(tmp, a, n);
+        memcpy(a, b, n);
+        memcpy(b, tmp, n);
+        a += n;
+        b += n;
+        size -= n;
+    }
+}
+
+static int guest_cmp_idx(const GuestQsortCtx *ctx, uint32_t base, uint32_t size,
+                         uint32_t ia, uint32_t ib) {
+    Cpu sub = *ctx->cpu;
+    sub.r0 = base + ia * size;
+    sub.r1 = base + ib * size;
     sub.lr = 0xDEADBEE0u;
-    call_target(&sub, g_mem, g_qsort_cmp);
+    call_target(&sub, ctx->mem, ctx->cmp_fn);
     return (int)(int32_t)sub.r0;
+}
+
+static void guest_sift_down(const GuestQsortCtx *ctx, uint32_t base, uint32_t size,
+                            uint32_t start, uint32_t count) {
+    if (count < 2u) return;
+    uint32_t root = start;
+    while (root <= (count - 2u) / 2u) {
+        uint32_t child = root * 2u + 1u;
+        if (child + 1u < count &&
+            guest_cmp_idx(ctx, base, size, child, child + 1u) < 0) {
+            child++;
+        }
+        if (guest_cmp_idx(ctx, base, size, root, child) >= 0) {
+            break;
+        }
+        guest_swap_elem(ctx->mem + base + root * size,
+                        ctx->mem + base + child * size, size);
+        root = child;
+    }
+}
+
+static void guest_qsort(Cpu *c, uint8_t *mem, uint32_t base, uint32_t count,
+                        uint32_t size, uint32_t cmp_fn) {
+    GuestQsortCtx ctx = { c, mem, cmp_fn };
+    for (uint32_t i = count / 2u; i > 0u; i--) {
+        guest_sift_down(&ctx, base, size, i - 1u, count);
+    }
+    for (uint32_t end = count - 1u; end > 0u; end--) {
+        guest_swap_elem(mem + base, mem + base + end * size, size);
+        guest_sift_down(&ctx, base, size, 0u, end);
+    }
 }
 
 static int streq(const char *a, const char *b) { return strcmp(a, b) == 0; }
@@ -720,11 +766,7 @@ static void import_dispatch(Cpu *c, uint8_t *mem, const char *n) {
     }
     if (streq(n, "qsort")) {
         if (c->r1 > 1u && c->r2 > 0u && c->r3 && c->r0 + c->r1 * c->r2 <= guest_mem_size) {
-            Cpu *prev_cpu = g_qsort_cpu;
-            uint32_t prev_cmp = g_qsort_cmp, prev_base = g_qsort_scratch_base;
-            g_qsort_cpu = c; g_qsort_cmp = c->r3; g_qsort_scratch_base = c->r0;
-            qsort(mem + c->r0, c->r1, c->r2, guest_qsort_cmp);
-            g_qsort_cpu = prev_cpu; g_qsort_cmp = prev_cmp; g_qsort_scratch_base = prev_base;
+            guest_qsort(c, mem, c->r0, c->r1, c->r2, c->r3);
         }
         return;
     }

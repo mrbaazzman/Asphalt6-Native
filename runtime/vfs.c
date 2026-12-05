@@ -116,6 +116,8 @@ static const char *userdata_root(void) {
     if (root[0]) return root;
     if (!a6pak_has_self() && file_exists("build/guest.bin")) {
         snprintf(root, sizeof(root), "build/userdata");
+    } else if (!a6pak_has_self() && file_exists("guest.bin")) {
+        snprintf(root, sizeof(root), "userdata");
     } else if (!a6pak_local_userdata_dir(root, sizeof(root))) {
         snprintf(root, sizeof(root), "build/userdata");
     }

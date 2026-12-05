@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+void gl_on_pre_swap(int pw, int ph);
+
 int   platform_init(int width, int height, const char *title);
 void  platform_shutdown(void);
 void  platform_poll(void);

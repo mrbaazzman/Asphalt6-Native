@@ -215,6 +215,11 @@ static void toggle_fullscreen(void) {
         SetWindowLongPtrA(g_hwnd, GWL_STYLE, (LONG_PTR)style);
         SetWindowPos(g_hwnd, HWND_TOP, wx, wy, ww, wh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     }
+    RECT cr;
+    if (GetClientRect(g_hwnd, &cr) && cr.right > 0 && cr.bottom > 0) {
+        g_width = cr.right;
+        g_height = cr.bottom;
+    }
 }
 
 static LRESULT CALLBACK platform_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -242,7 +247,7 @@ static LRESULT CALLBACK platform_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         if ((lp & 0x40000000L) != 0) return 0; /* ignore auto-repeat */
-        if (wp == VK_RETURN && (GetKeyState(VK_MENU) & 0x8000)) {
+        if ((wp == VK_RETURN && (GetKeyState(VK_MENU) & 0x8000)) || wp == VK_F11) {
             toggle_fullscreen();
             return 0;
         }
@@ -352,18 +357,23 @@ static HMODULE load_angle(void) {
     return NULL;
 }
 
+static int host_env_nonempty(const char *name, char *buf, DWORD cap) {
+    DWORD n = GetEnvironmentVariableA(name, buf, cap);
+    return n > 0 && n < cap && buf[0] != '\0';
+}
+
 static int host_dimension(const char *name, int fallback) {
-    const char *v = getenv(name);
-    if (v && *v) {
-        long n = strtol(v, NULL, 10);
+    char buf[64];
+    if (host_env_nonempty(name, buf, (DWORD)sizeof(buf))) {
+        long n = strtol(buf, NULL, 10);
         if (n >= 320 && n <= 7680) return (int)n;
     }
     return fallback;
 }
 
 static double detect_monitor_refresh_hz(void) {
-    const char *env_fps = getenv("ASPHALT6_FPS");
-    if (env_fps && *env_fps) {
+    char env_fps[64];
+    if (host_env_nonempty("ASPHALT6_FPS", env_fps, (DWORD)sizeof(env_fps))) {
         double req = strtod(env_fps, NULL);
         if (req >= 15.0 && req <= 1000.0) return req;
     }
@@ -378,18 +388,19 @@ static double detect_monitor_refresh_hz(void) {
 }
 
 int platform_init(int width, int height, const char *title) {
+    char buf[64];
     SetProcessDPIAware();
     if (timeBeginPeriod(1) == TIMERR_NOERROR) g_timer_period_set = 1;
-    g_no_cap = getenv("ASPHALT6_NO_CAP") != NULL;
+    g_no_cap = host_env_nonempty("ASPHALT6_NO_CAP", buf, (DWORD)sizeof(buf));
     g_target_fps = detect_monitor_refresh_hz();
     g_frame_dt = 1.0 / g_target_fps;
-    const char *env_w = getenv("ASPHALT6_WIDTH");
-    const char *env_h = getenv("ASPHALT6_HEIGHT");
-    int windowed_req = getenv("ASPHALT6_WINDOWED") != NULL;
-    int borderless_req = getenv("ASPHALT6_BORDERLESS") != NULL;
+    int has_w = host_env_nonempty("ASPHALT6_WIDTH", buf, (DWORD)sizeof(buf));
+    int has_h = host_env_nonempty("ASPHALT6_HEIGHT", buf, (DWORD)sizeof(buf));
+    int windowed_req = host_env_nonempty("ASPHALT6_WINDOWED", buf, (DWORD)sizeof(buf));
+    int borderless_req = host_env_nonempty("ASPHALT6_BORDERLESS", buf, (DWORD)sizeof(buf));
     int mon_w = GetSystemMetrics(SM_CXSCREEN);
     int mon_h = GetSystemMetrics(SM_CYSCREEN);
-    int borderless = borderless_req || (!windowed_req && !env_w && !env_h);
+    int borderless = borderless_req || (!windowed_req && !has_w && !has_h);
     g_is_fullscreen = borderless;
     int want_w = host_dimension("ASPHALT6_WIDTH", borderless && mon_w > 0 ? mon_w : width);
     int want_h = host_dimension("ASPHALT6_HEIGHT", borderless && mon_h > 0 ? mon_h : height);
@@ -434,6 +445,8 @@ int platform_init(int width, int height, const char *title) {
     wc.style = CS_OWNDC | CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = platform_wndproc;
     wc.hInstance = GetModuleHandleA(NULL);
+    wc.hIcon = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));
+    wc.hIconSm = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.lpszClassName = "Asphalt6HD";
     if (!RegisterClassExA(&wc)) return 0;
@@ -443,7 +456,7 @@ int platform_init(int width, int height, const char *title) {
                              NULL, NULL, wc.hInstance, NULL);
     if (!g_hwnd) return 0;
 
-    if (getenv("ASPHALT6_TEST_MINIMIZED")) {
+    if (getenv("ASPHALT6_TEST_MINIMIZED") || getenv("ASPHALT6_HEADLESS")) {
         ShowWindow(g_hwnd, SW_HIDE);
     } else {
         ShowWindow(g_hwnd, SW_SHOW);
@@ -607,6 +620,7 @@ void platform_poll(void) {
 }
 
 void platform_swap(void) {
+    gl_on_pre_swap(g_width, g_height);
     if (g_display && g_surface && g_swap) g_swap(g_display, g_surface);
     if (g_qpc_ready) {
         LARGE_INTEGER now;

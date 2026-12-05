@@ -60,10 +60,11 @@ void gl_bridge_dump_ppm(const char *path, int w, int h);
 
 uint32_t guest_mem_size = 0x20000000u; /* 512 MiB guest RAM */
 static uint8_t *g_mem = NULL;
-static __thread jmp_buf g_fault_jmp;
-static __thread int g_fault_armed = 0;
-static __thread uint32_t g_fault_addr = 0;
-static __thread int g_fault_kind = 0;
+static jmp_buf g_fault_jmp;
+static int g_fault_armed = 0;
+static DWORD g_fault_tid = 0;
+static uint32_t g_fault_addr = 0;
+static int g_fault_kind = 0;
 static volatile int g_crash_frame = -1;
 
 static void crash_log_append_hdr(const char *tag, uint32_t a, int b) {
@@ -106,9 +107,11 @@ static LONG WINAPI unhandled_seh_filter(EXCEPTION_POINTERS *ep) {
 }
 
 void guest_fault(uint32_t addr, int write) {
-    g_fault_addr = addr;
-    g_fault_kind = write;
-    if (g_fault_armed) longjmp(g_fault_jmp, 1);
+    if (g_fault_armed && GetCurrentThreadId() == g_fault_tid) {
+        g_fault_addr = addr;
+        g_fault_kind = write;
+        longjmp(g_fault_jmp, 1);
+    }
     crash_log_append_hdr("FATAL guest_fault", addr, write);
     exit(2);
 }
@@ -147,12 +150,18 @@ static void ensure_install_cwd(void) {
         }
     }
     if (GetFileAttributesA("build/guest.bin") != INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesA("guest.bin") != INVALID_FILE_ATTRIBUTES ||
         GetFileAttributesA("analysis/apk_extract/res/raw/data.txt") != INVALID_FILE_ATTRIBUTES) {
         return;
     }
     if (len == 0 || len >= MAX_PATH) return;
 
     char probe[MAX_PATH + 64];
+    snprintf(probe, sizeof(probe), "%s\\guest.bin", exe);
+    if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) {
+        SetCurrentDirectoryA(exe);
+        return;
+    }
     snprintf(probe, sizeof(probe), "%s\\build\\guest.bin", exe);
     if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) {
         SetCurrentDirectoryA(exe);
@@ -181,34 +190,39 @@ static void ensure_install_cwd(void) {
  *   --windowed, --fps=<n>, --no-cap  same as ASPHALT6_WINDOWED=1, ASPHALT6_FPS, ASPHALT6_NO_CAP=1 */
 static void apply_launch_args(int argc, char **argv) {
     const char *data = NULL;
-    char env[64];
+    int debug_log = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--data") == 0 && i + 1 < argc) data = argv[++i];
         else if (strncmp(argv[i], "--data=", 7) == 0) data = argv[i] + 7;
-        else if (strcmp(argv[i], "--windowed") == 0) _putenv("ASPHALT6_WINDOWED=1");
-        else if (strcmp(argv[i], "--no-cap") == 0) _putenv("ASPHALT6_NO_CAP=1");
+        else if (strcmp(argv[i], "--windowed") == 0) SetEnvironmentVariableA("ASPHALT6_WINDOWED", "1");
+        else if (strcmp(argv[i], "--no-cap") == 0) SetEnvironmentVariableA("ASPHALT6_NO_CAP", "1");
+        else if (strcmp(argv[i], "--debug-log") == 0) debug_log = 1;
         else if (strncmp(argv[i], "--fps=", 6) == 0) {
-            snprintf(env, sizeof(env), "ASPHALT6_FPS=%.40s", argv[i] + 6);
-            _putenv(env);
+            SetEnvironmentVariableA("ASPHALT6_FPS", argv[i] + 6);
         }
     }
-    if (!data || !data[0]) return;
-    installer_set_data_dir(data);
+    if (data && data[0]) {
+        installer_set_data_dir(data);
 
-    char logs[MAX_PATH], log_path[MAX_PATH + 32], prev_path[MAX_PATH + 32];
-    snprintf(logs, sizeof(logs), "%.240s\\logs", data);
-    CreateDirectoryA(data, NULL);
-    CreateDirectoryA(logs, NULL);
-    snprintf(log_path, sizeof(log_path), "%s\\asphalt6.log", logs);
-    snprintf(prev_path, sizeof(prev_path), "%s\\asphalt6-previous.log", logs);
-    MoveFileExA(log_path, prev_path, MOVEFILE_REPLACE_EXISTING);
-    if (freopen(log_path, "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+        char logs[MAX_PATH], log_path[MAX_PATH + 32], prev_path[MAX_PATH + 32];
+        snprintf(logs, sizeof(logs), "%.240s\\logs", data);
+        CreateDirectoryA(data, NULL);
+        CreateDirectoryA(logs, NULL);
+        snprintf(log_path, sizeof(log_path), "%s\\asphalt6.log", logs);
+        snprintf(prev_path, sizeof(prev_path), "%s\\asphalt6-previous.log", logs);
+        MoveFileExA(log_path, prev_path, MOVEFILE_REPLACE_EXISTING);
+        if (freopen(log_path, "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+        return;
+    }
+    if (debug_log) {
+        if (freopen("asphalt6_debug.log", "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+    }
 }
 
 int main(int argc, char **argv) {
     SetUnhandledExceptionFilter(unhandled_seh_filter);
-    apply_launch_args(argc, argv);
     ensure_install_cwd();
+    apply_launch_args(argc, argv);
     if (!platform_init(1280, 720, "Asphalt 6: Adrenaline HD")) {
         fprintf(stderr, "host: platform_init failed\n");
         return 1;
@@ -239,7 +253,8 @@ int main(int argc, char **argv) {
         free(pak_guest);
     } else {
         FILE *f = fopen("build/guest.bin", "rb");
-        if (!f) { perror("build/guest.bin"); return 1; }
+        if (!f) f = fopen("guest.bin", "rb");
+        if (!f) { perror("guest.bin"); return 1; }
         fseek(f, 0, SEEK_END);
         long sz = ftell(f);
         fseek(f, 0, SEEK_SET);
@@ -257,6 +272,7 @@ int main(int argc, char **argv) {
 
     uint32_t ctors[512];
     uint32_t nctors = load_init_array(NULL, ctors, 512);
+    g_fault_tid = GetCurrentThreadId();
     for (uint32_t i = 0; i < nctors; i++) {
         Cpu c;
         memset(&c, 0, sizeof(c));

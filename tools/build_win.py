@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hostinfo  # noqa: E402
+import icon_util  # noqa: E402
 import prereq  # noqa: E402
 from pyrun import NO_WINDOW  # noqa: E402
 
@@ -65,13 +66,32 @@ def stale(src: Path, obj: Path) -> bool:
         return True
     if src.stat().st_mtime > obj_time:
         return True
-    for header in HEADERS:
-        try:
-            if header.exists() and header.stat().st_mtime > obj_time:
+    if src.parent.name == "runtime":
+        for header in HEADERS:
+            try:
+                if header.exists() and header.stat().st_mtime > obj_time:
+                    return True
+            except OSError:
                 return True
-        except OSError:
-            return True
     return False
+
+
+def windres() -> str:
+    cc = Path(compiler())
+    wr = cc.with_name("windres.exe" if sys.platform == "win32" else "windres")
+    return str(wr) if wr.exists() else "windres"
+
+
+def compile_res(rc: Path, obj: Path) -> int:
+    rel_rc = os.path.relpath(rc, ROOT).replace("\\", "/")
+    rel_inc = os.path.relpath(rc.parent, ROOT).replace("\\", "/")
+    rel_obj = os.path.relpath(obj, ROOT).replace("\\", "/")
+    cmd = [windres(), "-I", rel_inc, "-I", "build", rel_rc, "-O", "coff", "-o", rel_obj]
+    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
+                       creationflags=NO_WINDOW)
+    if p.returncode != 0:
+        print(f"FAIL {rc}\n{p.stderr}\n{p.stdout}")
+    return p.returncode
 
 
 def compiler() -> str:
@@ -116,6 +136,8 @@ def main() -> int:
                     help="build with debug info")
     ap.add_argument("--portable", action="store_true",
                     help="compile baseline x86-64 (SSE2, no AVX2) to build/release/asphalt6_win.exe")
+    ap.add_argument("--console", action="store_true",
+                    help="keep console window instead of Win32 GUI (-mwindows)")
     args = ap.parse_args()
     DEBUG = args.debug
     PORTABLE = args.portable
@@ -127,6 +149,17 @@ def main() -> int:
     if not args.jobs:
         args.jobs = hostinfo.jobs()
         print(f"host: {hostinfo.describe()}")
+
+    ico_path = ROOT / "build" / "asphalt6_icon.ico"
+    rc_path = ROOT / "runtime" / "asphalt6.rc"
+    res_obj = OUT / "asphalt6_res.o"
+    if not ico_path.exists():
+        icon_util.build_clean_icon(ico_path)
+    if rc_path.exists() and (args.force or not res_obj.exists() or
+                             rc_path.stat().st_mtime > res_obj.stat().st_mtime or
+                             ico_path.stat().st_mtime > res_obj.stat().st_mtime):
+        if compile_res(rc_path, res_obj) != 0:
+            return 1
 
     dirty = [src for src in SOURCES if args.force or stale(src, object_for(src))]
     if dirty:
@@ -182,6 +215,7 @@ def main() -> int:
         setup_cmd = [
             compiler(), "-std=c11", "-O2", "-mwindows", "-Wall", "-Wextra", "-Werror",
             f"-I{ROOT / 'runtime'}", str(setup_src), str(inst_src),
+            *( [str(res_obj)] if res_obj.exists() else [] ),
             "-o", str(SETUP_EXE), "-lgdi32", "-luser32", "-lcomctl32", "-lcomdlg32", "-lshell32", "-lole32", "-luuid",
         ]
         setup_res = subprocess.run(setup_cmd, capture_output=True, text=True,
@@ -193,15 +227,22 @@ def main() -> int:
         print(f"built {SETUP_EXE}")
 
     exe_time = EXE.stat().st_mtime if EXE.exists() else -1.0
+    res_inputs = [res_obj] if res_obj.exists() else []
     need_link = args.force or not EXE.exists() or any(
-        obj.stat().st_mtime > exe_time for obj in objects)
+        obj.stat().st_mtime > exe_time for obj in objects + res_inputs)
     if not need_link:
         print(f"up to date: {EXE}")
         return 0
 
     print(f"linking {EXE.name}")
-    link_cmd = [compiler(), *(str(obj) for obj in objects),
-                "-o", str(EXE), "-lm", "-lgdi32", "-luser32", "-lwinmm"]
+    link_cmd = [compiler(), *( [] if args.console else ["-mwindows"] ),
+                *(str(obj) for obj in objects + res_inputs),
+                "-o", str(EXE), "-static",
+                "-Wl,--major-os-version,6,--minor-os-version,0",
+                "-Wl,--major-subsystem-version,6,--minor-subsystem-version,0",
+                "-Wl,--dynamicbase,--high-entropy-va,--nxcompat,--tsaware",
+                *([] if DEBUG else ["-s"]),
+                "-lm", "-lgdi32", "-luser32", "-lwinmm"]
     if DEBUG:
         link_cmd.insert(1, "-g")
     link = subprocess.run(link_cmd, capture_output=True, text=True,
@@ -212,6 +253,7 @@ def main() -> int:
             print("The executable is probably running; stop asphalt6_win.exe and retry.")
         print(link.stderr[:5000])
         return 1
+    icon_util.apply_pe_checksum(EXE)
     print(f"linked {EXE}")
     return 0
 
