@@ -21,11 +21,6 @@ int   platform_held_key(int code);
 void  platform_inject_key(int code, int down);
 int   platform_take_pointer(int *x, int *y, int *down);
 
-float  platform_gamepad_steer(void);
-int    platform_gamepad_gas(void);
-int    platform_gamepad_brake(void);
-int    platform_gamepad_nitro(void);
-int    platform_gamepad_b(void);
 double platform_frame_dt(void);
 
 #endif /* ASPHALT6_PLATFORM_H */

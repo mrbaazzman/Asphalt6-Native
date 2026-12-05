@@ -17,6 +17,7 @@
 #include "cpu.h"
 #include "mem.h"
 #include "platform.h"
+#include "controls.h"
 #include "resolution.h"
 #include "installer.h"
 
@@ -60,6 +61,47 @@ void gl_bridge_dump_ppm(const char *path, int w, int h);
 
 uint32_t guest_mem_size = 0x20000000u; /* 512 MiB guest RAM */
 static uint8_t *g_mem = NULL;
+static uint32_t g_host_env = 0;
+
+void controls_emit_guest_key(int guest_code, int is_down) {
+    platform_inject_key(guest_code, is_down);
+}
+
+void controls_emit_action_flag(uint32_t act_obj, uint32_t flag, int is_down) {
+    if (!act_obj || !g_mem) return;
+    Cpu c;
+    memset(&c, 0, sizeof(c));
+    c.r0 = act_obj + 0xc0u;
+    c.r1 = (uint32_t)(is_down ? 1 : 0);
+    c.r2 = flag;
+    c.r3 = 0u;
+    c.sp = MAIN_STACK_TOP - 8u;
+    c.lr = 0xDEADBEE0u;
+    call_target(&c, g_mem, FN_SET_ACTION_FLAG);
+}
+
+void controls_emit_steer_tilt(float steer_norm, int sens_0_100) {
+    if (!g_host_env || !g_mem) return;
+    float abs_s = steer_norm < 0.0f ? -steer_norm : steer_norm;
+    float sens_scale = 0.55f + ((float)sens_0_100 / 100.0f) * 0.90f;
+    float ax = -7.0f + abs_s * 1.2f;
+    float ay = steer_norm * 6.0f * sens_scale;
+    float az = -9.81f;
+    uint32_t uax, uay, uaz;
+    memcpy(&uax, &ax, 4);
+    memcpy(&uay, &ay, 4);
+    memcpy(&uaz, &az, 4);
+    Cpu c;
+    memset(&c, 0, sizeof(c));
+    c.r0 = g_host_env;
+    c.r1 = 0;
+    c.r2 = uax;
+    c.r3 = uay;
+    c.sp = MAIN_STACK_TOP - 8u;
+    st4(g_mem, c.sp, uaz);
+    c.lr = 0xDEADBEE0u;
+    call_target(&c, g_mem, FN_NATIVE_ACCEL);
+}
 static jmp_buf g_fault_jmp;
 static int g_fault_armed = 0;
 static DWORD g_fault_tid = 0;
@@ -299,6 +341,8 @@ int main(int argc, char **argv) {
 
     /* 2. Register Java class hooks via JNIEnv (matches GameGLSurfaceView / GameRenderer.onSurfaceCreated) */
     uint32_t env = java_bridge_env();
+    g_host_env = env;
+    controls_init();
     memset(&c, 0, sizeof(c)); c.r0 = env; c.r1 = 0x1218FF0u;
     run_guest(&c, FN_DEVICE_NATIVE_INIT);
     memset(&c, 0, sizeof(c)); c.r0 = env; c.r1 = 0x1218FF0u;
@@ -454,20 +498,16 @@ int main(int argc, char **argv) {
             }
         }
 
-        static int prev_gp_b = 0;
-        int cur_gp_b = platform_gamepad_b();
-        if (!in_race && cur_gp_b != prev_gp_b) {
-            platform_inject_key(4, cur_gp_b);
-        }
-        prev_gp_b = cur_gp_b;
+        int is_tilt = (ctrl_scheme == 0u || ctrl_scheme == 2u || ctrl_scheme == 6u);
+        controls_poll(in_race, is_tilt, act_obj, !in_race);
 
-        /* Deliver key events to guest:
+        /* Deliver queued key events (menus + camera + pause + automated tests) to guest:
          * - Menus use a 90-deg CCW D-pad layout on this Android build; rotate
          *   directional keys 90-deg CW so Up/Down/Left/Right match screen directions.
          * - Track active_guest_code per input code so KEY_UP always releases the
          *   exact scancode sent on KEY_DOWN across menu<->race transitions.
          * - Suppress drive/confirm KEY_DOWN in-race so FN_SET_ACTION_FLAG +
-         *   FN_NATIVE_ACCEL below own steering, gas, brake/drift, and nitro. */
+         *   FN_NATIVE_ACCEL via controls_poll() own steering, gas, brake/drift, and nitro. */
         static uint16_t active_guest_code[512];
         int code = 0, kdown = 0;
         while (platform_take_game_key(&code, &kdown)) {
@@ -495,75 +535,6 @@ int main(int argc, char **argv) {
             memset(&c, 0, sizeof(c));
             c.r0 = env; c.r1 = 0; c.r2 = send_code;
             run_guest(&c, kdown ? FN_KEY_DOWN : FN_KEY_UP);
-        }
-
-        /* Consistent in-race Gas (0x1), Brake/Reverse (0x2), Steer Left (0x4),
-         * Steer Right (0x8), and Nitro (0x200) matching the guest's 90-deg D-pad layout. */
-        static int prev_gas = 0, prev_brake = 0, prev_nitro = 0;
-        static int prev_left = 0, prev_right = 0, prev_in_race = 0;
-        int is_tilt = (ctrl_scheme == 0u || ctrl_scheme == 2u || ctrl_scheme == 6u);
-        int cur_gas   = (in_race && act_obj) ? (platform_held_key(0x67) || platform_gamepad_gas())   : 0;
-        int cur_brake = (in_race && act_obj) ? (platform_held_key(0x6c) || platform_gamepad_brake()) : 0;
-        int cur_nitro = (in_race && act_obj) ? (platform_held_key(0x137) || platform_gamepad_nitro()) : 0;
-        int cur_left  = (in_race && act_obj && !is_tilt) ? (platform_held_key(0x69) || platform_gamepad_steer() < -0.18f) : 0;
-        int cur_right = (in_race && act_obj && !is_tilt) ? (platform_held_key(0x6a) || platform_gamepad_steer() >  0.18f) : 0;
-        struct { int cur; int *prev; uint32_t flag; } actions[] = {
-            { cur_gas,   &prev_gas,   0x1u   },
-            { cur_brake, &prev_brake, 0x2u   },
-            { cur_nitro, &prev_nitro, 0x200u },
-            { cur_left,  &prev_left,  0x4u   },
-            { cur_right, &prev_right, 0x8u   },
-        };
-        if (act_obj && (in_race || prev_in_race)) {
-            for (int ai = 0; ai < (int)(sizeof(actions) / sizeof(actions[0])); ai++) {
-                if (actions[ai].cur != *actions[ai].prev) {
-                    memset(&c, 0, sizeof(c));
-                    c.r0 = act_obj + 0xc0u;
-                    c.r1 = (uint32_t)(actions[ai].cur ? 1 : 0);
-                    c.r2 = actions[ai].flag;
-                    c.r3 = 0;
-                    run_guest(&c, FN_SET_ACTION_FLAG);
-                    *actions[ai].prev = actions[ai].cur;
-                }
-            }
-        } else {
-            prev_gas = prev_brake = prev_nitro = prev_left = prev_right = 0;
-        }
-        prev_in_race = in_race;
-
-        /* Smooth progressive keyboard + analog XInput stick steering via FN_NATIVE_ACCEL */
-        {
-            static float g_steer = 0.0f;
-            float dt = (float)platform_frame_dt();
-            float gp = platform_gamepad_steer();
-            float abs_gp = gp < 0.0f ? -gp : gp;
-            if (!in_race) {
-                g_steer = 0.0f;
-            } else if (abs_gp > 0.01f) {
-                g_steer = gp;
-            } else {
-                int kl = platform_held_key(0x69);
-                int kr = platform_held_key(0x6a);
-                float target = (kl && !kr) ? -1.0f : ((kr && !kl) ? 1.0f : 0.0f);
-                float rate = (target == 0.0f || (target * g_steer < 0.0f)) ? 7.5f : 4.2f;
-                float step = rate * dt;
-                float diff = target - g_steer;
-                if (diff > step) g_steer += step;
-                else if (diff < -step) g_steer -= step;
-                else g_steer = target;
-            }
-            float abs_s = g_steer < 0.0f ? -g_steer : g_steer;
-            float ax = -7.0f + abs_s * 1.2f;
-            float ay = g_steer * 6.0f;
-            float az = -9.81f;
-            uint32_t uax, uay, uaz;
-            memcpy(&uax, &ax, 4); memcpy(&uay, &ay, 4); memcpy(&uaz, &az, 4);
-            memset(&c, 0, sizeof(c));
-            c.r0 = env; c.r1 = 0; c.r2 = uax; c.r3 = uay;
-            c.sp = MAIN_STACK_TOP - 8u;
-            st4(g_mem, c.sp, uaz);
-            c.lr = 0xDEADBEE0u;
-            call_target(&c, g_mem, FN_NATIVE_ACCEL);
         }
 
         if (prof) QueryPerformanceCounter(&pf1);

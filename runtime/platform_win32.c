@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "platform.h"
+#include "controls.h"
 #include "installer.h"
 
 typedef void *EGLDisplay;
@@ -51,39 +52,7 @@ typedef EGLBoolean (__stdcall *PFN_eglSwapInterval)(EGLDisplay, EGLint);
 typedef EGLBoolean (__stdcall *PFN_eglTerminate)(EGLDisplay);
 typedef void *     (__stdcall *PFN_eglGetProcAddress)(const char *);
 
-/* Minimal XInput structures (loaded dynamically from xinput1_4.dll / xinput9_1_0.dll) */
-typedef struct {
-    WORD  wButtons;
-    BYTE  bLeftTrigger;
-    BYTE  bRightTrigger;
-    SHORT sThumbLX;
-    SHORT sThumbLY;
-    SHORT sThumbRX;
-    SHORT sThumbRY;
-} XINPUT_GAMEPAD_A6;
-
-typedef struct {
-    DWORD             dwPacketNumber;
-    XINPUT_GAMEPAD_A6 Gamepad;
-} XINPUT_STATE_A6;
-
-typedef DWORD (WINAPI *PFN_XInputGetState)(DWORD, XINPUT_STATE_A6 *);
-
-#define XGP_DPAD_UP    0x0001
-#define XGP_DPAD_DOWN  0x0002
-#define XGP_DPAD_LEFT  0x0004
-#define XGP_DPAD_RIGHT 0x0008
-#define XGP_START      0x0010
-#define XGP_BACK       0x0020
-#define XGP_RB         0x0200
-#define XGP_A          0x1000
-#define XGP_B          0x2000
-#define XGP_X          0x4000
-#define XGP_Y          0x8000
-
 static HMODULE g_egl_module = NULL;
-static HMODULE g_xinput_module = NULL;
-static PFN_XInputGetState g_xinput_get_state = NULL;
 static HWND g_hwnd = NULL;
 static EGLDisplay g_display = NULL;
 static EGLSurface g_surface = NULL;
@@ -100,15 +69,6 @@ static int g_timer_period_set = 0;
 static int g_no_cap = 0;
 static double g_target_fps = 60.0;
 static double g_frame_dt = 1.0 / 60.0;
-
-static float g_gp_steer = 0.0f;
-static int g_gp_gas = 0;
-static int g_gp_brake = 0;
-static int g_gp_nitro = 0;
-static int g_gp_b = 0;
-static WORD g_gp_prev_btns = 0;
-static int g_gp_prev_ls_dir = 0; /* -1 left, +1 right, 0 center */
-static int g_gp_prev_ls_ud = 0;  /* -1 up, +1 down, 0 center */
 
 static int g_width = 1920;
 static int g_height = 1080;
@@ -168,40 +128,6 @@ static void queue_pointer(int px, int py, int down) {
     }
 }
 
-/* Map Windows VK_* to Linux/Gameloft keycodes used by notifyKeyPressed (0x42b5d8)
- * and notifyKeyReleased (0x42bfd8):
- *   0x67 (103) = UP     (Menu Up / Accelerate)
- *   0x6c (108) = DOWN   (Menu Down / Brake & Drift)
- *   0x69 (105) = LEFT   (Menu Prev / Steer Left)
- *   0x6a (106) = RIGHT  (Menu Next / Steer Right)
- *   0x130(304) = BTN_A  (Enter / UI Confirm)
- *   0x134(308) = BTN_Y  (C / V / Gamepad Y -> Cycle Camera)
- *   0x137(311) = BTN_TR (Space / Shift / N -> Nitro)
- *   4          = BACK   (Esc / Backspace / P -> Pause / Back)
- */
-static int vk_to_android(WPARAM vk) {
-    switch (vk) {
-    case VK_UP:
-    case 'W':        return 0x67;
-    case VK_DOWN:
-    case 'S':        return 0x6c;
-    case VK_LEFT:
-    case 'A':        return 0x69;
-    case VK_RIGHT:
-    case 'D':        return 0x6a;
-    case VK_RETURN:  return 0x130;
-    case VK_SPACE:
-    case VK_SHIFT:
-    case 'N':        return 0x137;
-    case 'C':
-    case 'V':        return 0x134;
-    case VK_ESCAPE:
-    case VK_BACK:
-    case 'P':        return 4;
-    default:         return 0;
-    }
-}
-
 static void toggle_fullscreen(void) {
     if (!g_hwnd) return;
     g_is_fullscreen = !g_is_fullscreen;
@@ -246,6 +172,7 @@ static LRESULT CALLBACK platform_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         for (int i = 1; i < KEY_STATE_MAX; i++) {
             if (g_key_src_mask[i] & 1u) queue_key_src(i, 0, 0);
         }
+        controls_clear_pressed_states();
         if (g_mouse_down) {
             g_mouse_down = 0;
             ReleaseCapture();
@@ -259,15 +186,13 @@ static LRESULT CALLBACK platform_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             return 0;
         }
         if (wp == VK_F4 && (GetKeyState(VK_MENU) & 0x8000)) { g_quit = 1; return 0; }
-        int ac = vk_to_android(wp);
-        if (ac) queue_key(ac, 1);
+        controls_handle_win32_key((uint16_t)wp, 1);
         g_key = (int)wp;
         return 0;
     }
     case WM_KEYUP:
     case WM_SYSKEYUP: {
-        int ac = vk_to_android(wp);
-        if (ac) queue_key(ac, 0);
+        controls_handle_win32_key((uint16_t)wp, 0);
         return 0;
     }
     case WM_LBUTTONDOWN:
@@ -509,11 +434,6 @@ int platform_init(int width, int height, const char *title) {
     QueryPerformanceFrequency(&g_qpc_freq);
     QueryPerformanceCounter(&g_last_frame_qpc);
     g_qpc_ready = 1;
-    g_xinput_module = LoadLibraryA("xinput1_4.dll");
-    if (!g_xinput_module) g_xinput_module = LoadLibraryA("xinput9_1_0.dll");
-    if (g_xinput_module) {
-        g_xinput_get_state = (PFN_XInputGetState)GetProcAddress(g_xinput_module, "XInputGetState");
-    }
     return 1;
 }
 
@@ -525,100 +445,6 @@ void platform_set_design_size(int width, int height) {
     if (height > 0) g_design_h = height;
 }
 
-static void poll_xinput(void) {
-    if (!g_xinput_get_state) return;
-    XINPUT_STATE_A6 xs;
-    int connected = 0;
-    for (DWORD slot = 0; slot < 4; slot++) {
-        memset(&xs, 0, sizeof(xs));
-        if (g_xinput_get_state(slot, &xs) == ERROR_SUCCESS) {
-            connected = 1;
-            break;
-        }
-    }
-    if (!connected) {
-        if (g_gp_prev_btns & XGP_DPAD_UP)    queue_key_src(0x67, 0, 1);
-        if (g_gp_prev_btns & XGP_DPAD_DOWN)  queue_key_src(0x6c, 0, 1);
-        if (g_gp_prev_btns & XGP_DPAD_LEFT)  queue_key_src(0x69, 0, 1);
-        if (g_gp_prev_btns & XGP_DPAD_RIGHT) queue_key_src(0x6a, 0, 1);
-        if (g_gp_prev_btns & XGP_A)          queue_key_src(0x130, 0, 1);
-        if (g_gp_prev_btns & (XGP_X | XGP_RB)) queue_key_src(0x137, 0, 1);
-        if (g_gp_prev_btns & XGP_Y)          queue_key_src(0x134, 0, 1);
-        if (g_gp_prev_btns & (XGP_START | XGP_BACK)) queue_key_src(4, 0, 1);
-        if (g_gp_prev_ls_dir == -1) queue_key_src(0x69, 0, 2);
-        if (g_gp_prev_ls_dir ==  1) queue_key_src(0x6a, 0, 2);
-        if (g_gp_prev_ls_ud  == -1) queue_key_src(0x67, 0, 2);
-        if (g_gp_prev_ls_ud  ==  1) queue_key_src(0x6c, 0, 2);
-        g_gp_prev_btns = 0;
-        g_gp_prev_ls_dir = 0;
-        g_gp_prev_ls_ud = 0;
-        g_gp_steer = 0.0f;
-        g_gp_gas = 0;
-        g_gp_brake = 0;
-        g_gp_nitro = 0;
-        g_gp_b = 0;
-        return;
-    }
-    WORD b = xs.Gamepad.wButtons;
-    WORD changed = (WORD)(b ^ g_gp_prev_btns);
-
-    /* D-Pad -> navigation / digital steer */
-    if (changed & XGP_DPAD_UP)    queue_key_src(0x67, (b & XGP_DPAD_UP) != 0, 1);
-    if (changed & XGP_DPAD_DOWN)  queue_key_src(0x6c, (b & XGP_DPAD_DOWN) != 0, 1);
-    if (changed & XGP_DPAD_LEFT)  queue_key_src(0x69, (b & XGP_DPAD_LEFT) != 0, 1);
-    if (changed & XGP_DPAD_RIGHT) queue_key_src(0x6a, (b & XGP_DPAD_RIGHT) != 0, 1);
-    if (changed & XGP_A)          queue_key_src(0x130, (b & XGP_A) != 0, 1);
-    if (changed & (XGP_X | XGP_RB)) {
-        int nd = ((b & (XGP_X | XGP_RB)) != 0);
-        queue_key_src(0x137, nd, 1);
-    }
-    if (changed & XGP_Y) queue_key_src(0x134, (b & XGP_Y) != 0, 1);
-    if (changed & (XGP_START | XGP_BACK)) {
-        queue_key_src(4, (b & (XGP_START | XGP_BACK)) != 0, 1);
-    }
-    g_gp_b = ((b & XGP_B) != 0);
-    g_gp_prev_btns = b;
-
-    /* Left Thumbstick X/Y: analog steering + menu stick navigation */
-    int lx = xs.Gamepad.sThumbLX;
-    int ly = xs.Gamepad.sThumbLY;
-    const int dz = 4600;
-    if (lx > dz) {
-        float t = (float)(lx - dz) / (32767.0f - (float)dz);
-        if (t > 1.0f) t = 1.0f;
-        g_gp_steer = t * (0.45f + 0.55f * t); /* fine precision near center, full lock at edge */
-    } else if (lx < -dz) {
-        float t = (float)(-lx - dz) / (32768.0f - (float)dz);
-        if (t > 1.0f) t = 1.0f;
-        g_gp_steer = -(t * (0.45f + 0.55f * t));
-    } else {
-        g_gp_steer = 0.0f;
-    }
-
-    int abs_lx = (lx < 0) ? -lx : lx;
-    int abs_ly = (ly < 0) ? -ly : ly;
-    int ls_dir = (lx > 18000) ? 1 : (lx < -18000 ? -1 : 0);
-    if (ls_dir != g_gp_prev_ls_dir) {
-        if (g_gp_prev_ls_dir == -1) queue_key_src(0x69, 0, 2);
-        if (g_gp_prev_ls_dir ==  1) queue_key_src(0x6a, 0, 2);
-        if (ls_dir == -1) queue_key_src(0x69, 1, 2);
-        if (ls_dir ==  1) queue_key_src(0x6a, 1, 2);
-        g_gp_prev_ls_dir = ls_dir;
-    }
-    int ls_ud = (abs_ly > 18000 && abs_ly > abs_lx) ? ((ly > 0) ? -1 : 1) : 0;
-    if (ls_ud != g_gp_prev_ls_ud) {
-        if (g_gp_prev_ls_ud == -1) queue_key_src(0x67, 0, 2);
-        if (g_gp_prev_ls_ud ==  1) queue_key_src(0x6c, 0, 2);
-        if (ls_ud == -1) queue_key_src(0x67, 1, 2);
-        if (ls_ud ==  1) queue_key_src(0x6c, 1, 2);
-        g_gp_prev_ls_ud = ls_ud;
-    }
-
-    g_gp_gas = (xs.Gamepad.bRightTrigger > 35);
-    g_gp_brake = (xs.Gamepad.bLeftTrigger > 35) || ((b & XGP_B) != 0);
-    g_gp_nitro = ((b & (XGP_X | XGP_RB | XGP_A)) != 0);
-}
-
 void platform_poll(void) {
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -626,7 +452,6 @@ void platform_poll(void) {
         DispatchMessageA(&msg);
     }
     gl_on_pre_swap(g_width, g_height);
-    poll_xinput();
 }
 
 void platform_swap(void) {
@@ -663,9 +488,6 @@ void platform_shutdown(void) {
     g_hwnd = NULL;
     if (g_egl_module) FreeLibrary(g_egl_module);
     g_egl_module = NULL;
-    if (g_xinput_module) FreeLibrary(g_xinput_module);
-    g_xinput_module = NULL;
-    g_xinput_get_state = NULL;
 }
 
 int platform_should_quit(void) { return g_quit; }
@@ -699,10 +521,5 @@ void *platform_gl_proc(const char *name) {
     return g_get_proc ? g_get_proc(name) : NULL;
 }
 
-float platform_gamepad_steer(void)  { return g_gp_steer; }
-int   platform_gamepad_gas(void)    { return g_gp_gas; }
-int   platform_gamepad_brake(void)  { return g_gp_brake; }
-int   platform_gamepad_nitro(void)  { return g_gp_nitro; }
-int   platform_gamepad_b(void)      { return g_gp_b; }
 double platform_frame_dt(void)      { return g_frame_dt; }
 #endif /* _WIN32 */

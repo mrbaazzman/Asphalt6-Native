@@ -89,6 +89,23 @@ DEF_OV_WRAP(a7a99c)
 DEF_OV_WRAP(a7a9e4)
 DEF_OV_WRAP(b38004)
 DEF_OV_WRAP(b38d54)
+DEF_OV_WRAP(43d184)
+DEF_OV_WRAP(497054)
+DEF_OV_WRAP(497108)
+DEF_OV_WRAP(49739c)
+DEF_OV_WRAP(6070c4)
+DEF_OV_WRAP(65e794)
+DEF_OV_WRAP(727a54)
+
+void call_original_target(Cpu *c, uint8_t *mem, uint32_t target) {
+    FnPtr fn = lookup_fn_bsearch(target & ~1u);
+    if (fn) {
+        c->TB = target & 1u;
+        fn(c, mem);
+        return;
+    }
+    guest_fault(target, 2);
+}
 
 static void install_overrides(void) {
 #define INSTALL_OV(hex) do { \
@@ -106,6 +123,13 @@ static void install_overrides(void) {
     INSTALL_OV(a7a9e4);
     INSTALL_OV(b38004);
     INSTALL_OV(b38d54);
+    INSTALL_OV(43d184);
+    INSTALL_OV(497054);
+    INSTALL_OV(497108);
+    INSTALL_OV(49739c);
+    INSTALL_OV(6070c4);
+    INSTALL_OV(65e794);
+    INSTALL_OV(727a54);
 #undef INSTALL_OV
 }
 #endif

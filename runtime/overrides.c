@@ -1,6 +1,9 @@
 /*
- * Targeted native hooks for Asphalt 6 HD (license bypass, WinMM waveOut audio pump,
- * Mini Cooper car paint overlay fix, debug printer log).
+ * Targeted native hooks for Asphalt 6 HD:
+ *   - License bypass, WinMM waveOut audio pump, Mini Cooper paint overlay fix
+ *   - CarControl auto-accelerate sync with PC Controls config
+ *   - Native gameswf "PC CONTROLS" button & interactive key/controller rebinding
+ *     submenu inside both main_menu_option.swf and igMenu.swf
  */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -15,34 +18,87 @@
 
 #include "cpu.h"
 #include "mem.h"
+#include "controls.h"
 
 void call_target(Cpu *c, uint8_t *mem, uint32_t target);
+void call_original_target(Cpu *c, uint8_t *mem, uint32_t target);
 
 /* Verified libasphalt6.so addresses:
  *   0x42cd90  ALicenseCheck::GetIMEI
- *   0x51fb24  T_TextureHelper::CalcOverlayPixel (blue tint/overlay luminance preservation)
+ *   0x43d184  CustomizeControlsFlashEvent
+ *   0x43e174  Singleton<T_SWFManager>::GetInstance
+ *   0x497054  GP_Option::ExecuteSetGameData
+ *   0x497108  GP_Option::InitOptions
+ *   0x49739c  GP_Option::SetOptionsFromFlash
+ *   0x51fb24  T_TextureHelper::CalcOverlayPixel
+ *   0x60513c  T_SWFManager::SWFIsLoaded
+ *   0x6070c4  T_SWFManager::SWFUpdate
+ *   0x608a94  T_SWFManager::GetFx
+ *   0x608e40  T_SWFManager::GetFxByByFlashFile
+ *   0x65e794  CarControl::InitCarControlSettings
+ *   0x7b60c4  RenderFX::Find
+ *   0x7b6174  RenderFX::InvokeASCallback
+ *   0x7b624c  RenderFX::SetMember(const char*, const char*, as_value&)
+ *   0x7b6564  RenderFX::SetVisible
+ *   0x7b6878  RenderFX::SetPosition
+ *   0x7b69ac  RenderFX::SetText
  *   0x8cdf34  vox::DriverAndroid::_InitOSL
  *   0x8ce1c4  vox::DriverAndroid::_InitAT
  *   0x8cedd0  vox::DriverCallbackSourceInterface::SetDriverSampleRate
- *   0x8d1850  vox::DriverCallbackInterface::FillBuffer (locks drv+4 around 0x8d170c _FillBuffer)
+ *   0x8d1850  vox::DriverCallbackInterface::FillBuffer
  *   0xa7a99c  _PrinterLog1
  *   0xa7a9e4  _PrinterLog
  *   0xb38004  ALicenseCheck_InitLicense
  *   0xb38d54  ALicenseCheck_ValidateLicense
  */
-#define FN_GET_IMEI           0x42cd90u
-#define FN_IS_LOWRES_PLAT     0x50ca98u
-#define FN_IS_LOWRES_SCREEN   0x50cb3cu
-#define FN_CALC_OVERLAY       0x51fb24u
-#define FN_IS_USING_LOWRES_TX 0x6a8a8cu
-#define FN_VOX_INIT_OSL       0x8cdf34u
-#define FN_VOX_INIT_AT        0x8ce1c4u
-#define FN_VOX_SET_RATE       0x8cedd0u
-#define FN_VOX_FILL_BUFFER    0x8d1850u
-#define FN_PRINTER_LOG1       0xa7a99cu
-#define FN_PRINTER_LOG        0xa7a9e4u
-#define FN_INIT_LICENSE       0xb38004u
-#define FN_VALIDATE_LICENSE   0xb38d54u
+#define FN_GET_IMEI              0x42cd90u
+#define FN_ASVAL_DTOR            0x431470u
+#define FN_ASVAL_CTOR_STR        0x431494u
+#define FN_ASVAL_CTOR_DEF        0x438a90u
+#define FN_CUST_CTRL_EV          0x43d184u
+#define FN_SWFMGR_INST           0x43e174u
+#define FN_ASVAL_CTOR_BOOL       0x450520u
+#define FN_ASVAL_CTOR_DBL        0x470a98u
+#define FN_GP_OPT_SETDATA        0x497054u
+#define FN_GP_OPT_INIT           0x497108u
+#define FN_GP_OPT_FROM_FLASH     0x49739cu
+#define FN_IS_LOWRES_PLAT        0x50ca98u
+#define FN_IS_LOWRES_SCREEN      0x50cb3cu
+#define FN_CALC_OVERLAY          0x51fb24u
+#define FN_SWFMGR_IS_LOADED      0x60513cu
+#define FN_SWFMGR_UPDATE         0x6070c4u
+#define FN_SWFMGR_GET_FX         0x608a94u
+#define FN_SWFMGR_GET_FX_BY_FILE 0x608e40u
+#define FN_CAR_INIT_SETTINGS     0x65e794u
+#define FN_IS_USING_LOWRES_TX    0x6a8a8cu
+#define FN_RFX_PRINTF            0x727a54u
+#define FN_ASVAL_DROP_REFS       0x7870ccu
+#define FN_ASVAL_SET_CPP_FN      0x7872b0u
+#define FN_RFX_TRACE_HIER        0x7b0ba8u
+#define FN_RFX_FIND              0x7b60c4u
+#define FN_RFX_INVOKE            0x7b6174u
+#define FN_RFX_SET_MEMBER        0x7b624cu
+#define FN_RFX_SET_VISIBLE       0x7b6564u
+#define FN_RFX_SET_POS           0x7b6878u
+#define FN_RFX_SET_TEXT          0x7b69acu
+#define FN_VOX_INIT_OSL          0x8cdf34u
+#define FN_VOX_INIT_AT           0x8ce1c4u
+#define FN_VOX_SET_RATE          0x8cedd0u
+#define FN_VOX_FILL_BUFFER       0x8d1850u
+#define FN_PRINTER_LOG1          0xa7a99cu
+#define FN_PRINTER_LOG           0xa7a9e4u
+#define FN_INIT_LICENSE          0xb38004u
+#define FN_VALIDATE_LICENSE      0xb38d54u
+
+/* Synthetic guest stub addresses dispatched cleanly via dispatch.c -> call_override */
+#define PC_BTN_COUNT             10u
+#define STUB_PC_OPEN_BTN         0x0151A000u
+#define STUB_PC_BACK_BTN         0x0151A004u
+#define STUB_PC_BTN_BASE         0x0151A010u
+#define STUB_PC_BTN_END          (STUB_PC_BTN_BASE + PC_BTN_COUNT * 4u)
+
+/* Dedicated scratch region for AS callback arg vectors / strings */
+#define SCRATCH_STACK_TOP        0x01FC0000u /* note audio uses <=0x01FC0000 down; Flash runs on main thread stack */
 
 #ifdef _WIN32
 #define AUDIO_BUFFERS 6
@@ -132,14 +188,510 @@ static void audio_start(uint8_t *mem, uint32_t drv) {
 }
 #endif
 
+/* ---------------- RenderFX / gameswf Flash Injection Helpers ---------------- */
+static void init_sub_cpu(Cpu *sub, uint32_t sp) {
+    memset(sub, 0, sizeof(*sub));
+    sub->sp = sp & ~7u;
+    sub->lr = 0xDEADBEE0u;
+    sub->fpscr = 0x01000000u;
+}
+
+static int ok_ptr(uint32_t addr, uint32_t sz) {
+    return addr >= 0x01350000u && sz <= guest_mem_size && addr <= guest_mem_size - sz;
+}
+
+static uint32_t push_cstr(uint8_t *mem, const char *s, uint32_t *sp_cur) {
+    size_t len = strlen(s) + 1u;
+    uint32_t aligned = (uint32_t)((len + 7u) & ~7u);
+    *sp_cur -= aligned;
+    uint32_t addr = *sp_cur;
+    if (guest_ok(addr, (uint32_t)len)) memcpy(mem + addr, s, len);
+    return addr;
+}
+
+static void gs_val_init_undef(uint8_t *mem, uint32_t val, uint32_t sp_work) {
+    Cpu sub;
+    init_sub_cpu(&sub, sp_work);
+    sub.r0 = val;
+    call_target(&sub, mem, FN_ASVAL_CTOR_DEF);
+}
+
+static void gs_val_fini(uint8_t *mem, uint32_t val, uint32_t sp_work) {
+    Cpu sub;
+    init_sub_cpu(&sub, sp_work);
+    sub.r0 = val;
+    call_target(&sub, mem, FN_ASVAL_DTOR);
+}
+
+static void gs_val_ctor_str(uint8_t *mem, uint32_t val, uint32_t cstr_addr, uint32_t sp_work) {
+    Cpu sub;
+    init_sub_cpu(&sub, sp_work);
+    sub.r0 = val;
+    sub.r1 = cstr_addr;
+    call_target(&sub, mem, FN_ASVAL_CTOR_STR);
+}
+
+static void gs_val_ctor_dbl(uint8_t *mem, uint32_t val, double d, uint32_t sp_work) {
+    uint64_t bits = 0;
+    memcpy(&bits, &d, 8u);
+    Cpu sub;
+    init_sub_cpu(&sub, sp_work);
+    sub.r0 = val;
+    sub.r2 = (uint32_t)(bits & 0xFFFFFFFFu);
+    sub.r3 = (uint32_t)(bits >> 32);
+    call_target(&sub, mem, FN_ASVAL_CTOR_DBL);
+}
+
+static void gs_val_ctor_bool(uint8_t *mem, uint32_t val, int b, uint32_t sp_work) {
+    Cpu sub;
+    init_sub_cpu(&sub, sp_work);
+    sub.r0 = val;
+    sub.r1 = b ? 1u : 0u;
+    call_target(&sub, mem, FN_ASVAL_CTOR_BOOL);
+}
+
+static void gs_val_ctor_cpp_fn(uint8_t *mem, uint32_t val, uint32_t fn_addr, uint32_t sp_work) {
+    gs_val_init_undef(mem, val, sp_work);
+    Cpu sub;
+    init_sub_cpu(&sub, sp_work);
+    sub.r0 = val;
+    sub.r1 = fn_addr;
+    call_target(&sub, mem, FN_ASVAL_SET_CPP_FN);
+}
+
+static uint32_t rfx_find(uint8_t *mem, uint32_t fx, const char *path, uint32_t sp_top) {
+    uint32_t sp = sp_top;
+    uint32_t p_path = push_cstr(mem, path, &sp);
+    Cpu sub;
+    init_sub_cpu(&sub, sp - 0x40u);
+    sub.r0 = fx;
+    sub.r1 = p_path;
+    call_target(&sub, mem, FN_RFX_FIND);
+    return sub.r0;
+}
+
+static int rfx_is_visible(uint8_t *mem, uint32_t fx, const char *path, uint32_t sp_top) {
+    uint32_t ch = rfx_find(mem, fx, path, sp_top);
+    if (!ok_ptr(ch, 0xA0u)) return 0;
+    return mem[ch + 0x9bu] != 0u ? 1 : 0;
+}
+
+static void rfx_set_visible(uint8_t *mem, uint32_t fx, const char *path, int vis, uint32_t sp_top) {
+    uint32_t sp = sp_top;
+    uint32_t p_path = push_cstr(mem, path, &sp);
+    Cpu sub;
+    init_sub_cpu(&sub, sp - 0x40u);
+    sub.r0 = fx;
+    sub.r1 = p_path;
+    sub.r2 = vis ? 1u : 0u;
+    call_target(&sub, mem, FN_RFX_SET_VISIBLE);
+}
+
+static void rfx_set_member_val(uint8_t *mem, uint32_t fx, const char *path, const char *key,
+                               uint32_t val_addr, uint32_t sp_top) {
+    uint32_t sp = sp_top;
+    uint32_t p_path = push_cstr(mem, path, &sp);
+    uint32_t p_key  = push_cstr(mem, key,  &sp);
+    Cpu sub;
+    init_sub_cpu(&sub, sp - 0x40u);
+    sub.r0 = fx;
+    sub.r1 = p_path;
+    sub.r2 = p_key;
+    sub.r3 = val_addr;
+    call_target(&sub, mem, FN_RFX_SET_MEMBER);
+}
+
+static void rfx_set_num(uint8_t *mem, uint32_t fx, const char *path, const char *key,
+                        double d, uint32_t sp_top) {
+    uint32_t sp = sp_top - 16u;
+    uint32_t aval = sp;
+    uint32_t wk = sp - 0x40u;
+    gs_val_ctor_dbl(mem, aval, d, wk);
+    rfx_set_member_val(mem, fx, path, key, aval, wk - 0x40u);
+    gs_val_fini(mem, aval, wk);
+}
+
+static void rfx_set_bool(uint8_t *mem, uint32_t fx, const char *path, const char *key,
+                         int b, uint32_t sp_top) {
+    uint32_t sp = sp_top - 16u;
+    uint32_t aval = sp;
+    uint32_t wk = sp - 0x40u;
+    gs_val_ctor_bool(mem, aval, b, wk);
+    rfx_set_member_val(mem, fx, path, key, aval, wk - 0x40u);
+    gs_val_fini(mem, aval, wk);
+}
+
+static void rfx_set_str(uint8_t *mem, uint32_t fx, const char *path, const char *key,
+                        const char *s, uint32_t sp_top) {
+    uint32_t sp = sp_top;
+    uint32_t cs = push_cstr(mem, s, &sp);
+    sp -= 16u;
+    uint32_t aval = sp;
+    uint32_t wk = sp - 0x40u;
+    gs_val_ctor_str(mem, aval, cs, wk);
+    rfx_set_member_val(mem, fx, path, key, aval, wk - 0x40u);
+    gs_val_fini(mem, aval, wk);
+}
+
+static void rfx_set_cpp_fn(uint8_t *mem, uint32_t fx, const char *path, const char *key,
+                           uint32_t fn_addr, uint32_t sp_top) {
+    uint32_t sp = sp_top - 16u;
+    uint32_t aval = sp;
+    uint32_t wk = sp - 0x40u;
+    gs_val_ctor_cpp_fn(mem, aval, fn_addr, wk);
+    rfx_set_member_val(mem, fx, path, key, aval, wk - 0x40u);
+    gs_val_fini(mem, aval, wk);
+}
+
+static void rfx_set_text_html(uint8_t *mem, uint32_t fx, const char *path, const char *html,
+                              uint32_t sp_top) {
+    rfx_set_bool(mem, fx, path, "html", 1, sp_top);
+    rfx_set_str(mem, fx, path, "htmlText", html, sp_top);
+}
+
+static void rfx_invoke(uint8_t *mem, uint32_t fx, const char *path, const char *method,
+                       uint32_t argv_addr, int argc, uint32_t sp_top) {
+    uint32_t sp = sp_top;
+    uint32_t p_path = push_cstr(mem, path, &sp);
+    uint32_t p_meth = push_cstr(mem, method, &sp);
+    sp = (sp - 16u) & ~7u;
+    st4(mem, sp + 0u, (uint32_t)argc);
+    Cpu sub;
+    memset(&sub, 0, sizeof(sub));
+    sub.sp = sp;
+    sub.lr = 0xDEADBEE0u;
+    sub.fpscr = 0x01000000u;
+    sub.r0 = fx;
+    sub.r1 = p_path;
+    sub.r2 = p_meth;
+    sub.r3 = argv_addr;
+    call_target(&sub, mem, FN_RFX_INVOKE);
+}
+
+static void play_flash_sfx(uint8_t *mem, uint32_t fx, const char *sfx, uint32_t sp_top) {
+    uint32_t sp = sp_top;
+    uint32_t cs = push_cstr(mem, sfx, &sp);
+    sp -= 16u;
+    uint32_t arg = sp;
+    uint32_t wk = sp - 0x40u;
+    gs_val_ctor_str(mem, arg, cs, wk);
+    rfx_invoke(mem, fx, "_root", "playSound", arg, 1, wk - 0x40u);
+    gs_val_fini(mem, arg, wk);
+}
+
+/* Locate active SWF containing _root.menu_controls.component_controls (Main Menu or IGM Pause) */
+static uint32_t find_controls_fx(uint8_t *mem, uint32_t sp_top, int *out_is_igm) {
+    Cpu s;
+    init_sub_cpu(&s, sp_top);
+    call_target(&s, mem, FN_SWFMGR_INST);
+    uint32_t mgr = s.r0;
+    if (!ok_ptr(mgr, 0x40u)) return 0u;
+
+    /* T_SWFManager stores exactly 6 slots (state[6] at +0x04, RenderFX*[6] at +0x1c). */
+    for (uint32_t slot = 0u; slot < 6u; slot++) {
+        init_sub_cpu(&s, sp_top);
+        s.r0 = mgr; s.r1 = slot;
+        call_target(&s, mem, FN_SWFMGR_IS_LOADED);
+        if (!s.r0) continue;
+
+        init_sub_cpu(&s, sp_top);
+        s.r0 = mgr; s.r1 = slot;
+        call_target(&s, mem, FN_SWFMGR_GET_FX);
+        uint32_t fx = s.r0;
+        if (!ok_ptr(fx, 0x60u)) continue;
+        uint32_t p40 = ld4(mem, fx + 0x40u);
+        if (!ok_ptr(p40, 8u)) continue;
+
+        if (rfx_find(mem, fx, "_root.menu_controls.component_controls", sp_top - 0x40u)) {
+            if (out_is_igm) {
+                *out_is_igm = rfx_find(mem, fx, "_root.menu_custom_controls", sp_top - 0x40u) ? 1 : 0;
+            }
+            return fx;
+        }
+    }
+    return 0u;
+}
+
+/* ---------------- PC CONTROLS UI Builder & Sync ---------------- */
+static int g_pc_subscreen = 0;
+static uint32_t g_last_fx = 0;
+static int g_was_ctrl_vis = 0;
+static int g_ctrl_frames = 0;
+static int g_pc_open_frames = 0;
+static int g_prev_cap_act = -1;
+static int g_prev_pad_conn = -1;
+static uint8_t g_stock_ctrl_vis[24];
+
+static const char *const k_stock_ctrl_nodes[] = {
+    "_root.menu_controls.component_controls.display_controls",
+    "_root.menu_controls.component_controls.txt_control_btn1",
+    "_root.menu_controls.component_controls.txt_control_btn2",
+    "_root.menu_controls.component_controls.txt_control_btn3",
+    "_root.menu_controls.component_controls.txt_control_btn4",
+    "_root.menu_controls.component_controls.txt_control_btn5",
+    "_root.menu_controls.component_controls.txt_control_btn6",
+    "_root.menu_controls.component_controls.txt_control_btn7",
+    "_root.menu_controls.component_controls.txt_control_btn8",
+    "_root.menu_controls.component_controls.txt_control_btn9",
+    "_root.menu_controls.component_controls.txt_control_btn10",
+    "_root.menu_controls.component_controls.txt_control_btn11",
+    "_root.menu_controls.component_controls.txt_control_btn12",
+    "_root.menu_controls.component_controls.txt_control_btn13",
+    "_root.menu_controls.component_controls.value_auto_accelerate",
+    "_root.menu_controls.component_controls.value_controls",
+    "_root.menu_controls.component_controls.txt_auto_accelerate",
+    "_root.menu_controls.component_controls.txt_controls",
+    "_root.menu_controls.component_controls.btn_next",
+    "_root.menu_controls.component_controls.btn_prev",
+    "_root.menu_controls.component_controls.component_control_type",
+    "_root.menu_controls.component_controls.custom_controls_btn",
+    "_root.menu_controls.component_controls.btn_pc_controls",
+    "_root.menu_controls.component_controls.back_btn"
+};
+
+static void format_btn_html(char *out, size_t cap, const char *text, const char *hex_color, int pt) {
+    snprintf(out, cap,
+             "<p align=\"center\"><font face=\"Arial\" size=\"%d\" color=\"%s\"><b>%s</b></font></p>",
+             pt, hex_color, text);
+}
+
+/* Attach and configure an exported Gameloft SimpleButton (btn_main in main_menu_option,
+ * no_btn in igMenu) centered at (cx, cy) with desired size (w, h) in component_controls space. */
+static void attach_pc_button(uint8_t *mem, uint32_t fx, int is_igm, const char *inst_name,
+                             double depth, double cx, double cy, double w, double h,
+                             uint32_t stub_addr, uint32_t sp_top) {
+    char p_btn[128], p_icon[144], p_lbl[144], p_txt[160];
+    snprintf(p_btn, sizeof(p_btn), "_root.menu_controls.component_controls.%s", inst_name);
+    snprintf(p_icon, sizeof(p_icon), "%s.mc_icon", p_btn);
+    snprintf(p_lbl,  sizeof(p_lbl),  "%s.mc_label", p_btn);
+    snprintf(p_txt,  sizeof(p_txt),  "%s.%s", p_lbl, is_igm ? "tf" : "txt_label");
+
+    if (!rfx_find(mem, fx, p_btn, sp_top)) {
+        uint32_t sp = sp_top;
+        uint32_t cid = push_cstr(mem, is_igm ? "no_btn" : "btn_main", &sp);
+        uint32_t cin = push_cstr(mem, inst_name, &sp);
+        sp -= 48u;
+        uint32_t args = sp;
+        uint32_t wk = sp - 0x80u;
+        gs_val_ctor_str(mem, args + 0u,  cid, wk);
+        gs_val_ctor_str(mem, args + 12u, cin, wk);
+        gs_val_ctor_dbl(mem, args + 24u, depth, wk);
+        rfx_invoke(mem, fx, "_root.menu_controls.component_controls", "attachMovie", args, 3, wk - 0x40u);
+        gs_val_fini(mem, args + 0u,  wk);
+        gs_val_fini(mem, args + 12u, wk);
+        gs_val_fini(mem, args + 24u, wk);
+    }
+
+    if (is_igm) {
+        double sx = (w / 336.0) * 100.0;
+        double sy = (h / 82.0)  * 100.0;
+        rfx_set_num(mem, fx, p_btn, "_xscale", sx, sp_top);
+        rfx_set_num(mem, fx, p_btn, "_yscale", sy, sp_top);
+        rfx_set_num(mem, fx, p_btn, "_x", cx - 996.0 * (sx / 100.0), sp_top);
+        rfx_set_num(mem, fx, p_btn, "_y", cy - 506.0 * (sy / 100.0), sp_top);
+    } else {
+        double sx = (w / 394.0) * 100.0;
+        double sy = (h / 259.0) * 100.0;
+        rfx_set_visible(mem, fx, p_icon, 0, sp_top);
+        rfx_set_bool(mem, fx, p_btn, "no_icon", 1, sp_top);
+        rfx_set_num(mem, fx, p_btn, "_xscale", sx, sp_top);
+        rfx_set_num(mem, fx, p_btn, "_yscale", sy, sp_top);
+        rfx_set_num(mem, fx, p_btn, "_x", cx, sp_top);
+        rfx_set_num(mem, fx, p_btn, "_y", cy, sp_top);
+        /* Keep label centered inside btn_main glass card (visible body y ~ +90..+280 in local coords) */
+        double inv_sx = (sx > 1.0) ? (10000.0 / sx) : 100.0;
+        double inv_sy = (sy > 1.0) ? (10000.0 / sy) : 100.0;
+        rfx_set_visible(mem, fx, p_lbl, 1, sp_top);
+        rfx_set_num(mem, fx, p_lbl, "_alpha", 100.0, sp_top);
+        rfx_set_num(mem, fx, p_lbl, "_xscale", inv_sx, sp_top);
+        rfx_set_num(mem, fx, p_lbl, "_yscale", inv_sy, sp_top);
+        double lbl_x = (w < 210.0) ? -48.0 : ((w < 260.0) ? -95.0 : -135.0);
+        rfx_set_num(mem, fx, p_lbl, "_x", lbl_x, sp_top);
+        rfx_set_num(mem, fx, p_lbl, "_y", (h < 68.0) ? 205.0 : (230.0 - 15.0 * (inv_sy / 100.0)), sp_top);
+        rfx_set_bool(mem, fx, p_txt, "wordWrap", 0, sp_top);
+    }
+    rfx_set_bool(mem, fx, p_btn, "disabled", 0, sp_top);
+    rfx_set_cpp_fn(mem, fx, p_btn, "onUp", stub_addr, sp_top);
+    rfx_set_cpp_fn(mem, fx, p_btn, "onRelease", stub_addr, sp_top);
+}
+
+static void set_pc_button_label(uint8_t *mem, uint32_t fx, int is_igm, const char *inst_name,
+                                const char *text, const char *color, int pt, uint32_t sp_top) {
+    char p_btn[128], p_txt[160], html[384];
+    snprintf(p_btn, sizeof(p_btn), "_root.menu_controls.component_controls.%s", inst_name);
+    snprintf(p_txt, sizeof(p_txt), "%s.mc_label.%s", p_btn, is_igm ? "tf" : "txt_label");
+    rfx_set_str(mem, fx, p_btn, "label", text, sp_top);
+    {
+        uint32_t sp = sp_top;
+        uint32_t cs = push_cstr(mem, text, &sp);
+        sp -= 16u;
+        uint32_t arg = sp;
+        uint32_t wk = sp - 0x40u;
+        gs_val_ctor_str(mem, arg, cs, wk);
+        rfx_invoke(mem, fx, p_btn, "setLabel", arg, 1, wk - 0x40u);
+        gs_val_fini(mem, arg, wk);
+    }
+    rfx_set_bool(mem, fx, p_txt, "wordWrap", 0, sp_top);
+    format_btn_html(html, sizeof(html), text, color, pt);
+    rfx_set_text_html(mem, fx, p_txt, html, sp_top);
+}
+
+static void ensure_entry_button(uint8_t *mem, uint32_t fx, int is_igm, uint32_t sp_top) {
+    if (g_pc_subscreen) return;
+    double cy = is_igm ? 120.0 : 195.0;
+    attach_pc_button(mem, fx, is_igm, "btn_pc_controls", 250.0, 760.0, cy, 235.0, 74.0,
+                     STUB_PC_OPEN_BTN, sp_top);
+    rfx_set_visible(mem, fx, "_root.menu_controls.component_controls.btn_pc_controls", 1, sp_top);
+    set_pc_button_label(mem, fx, is_igm, "btn_pc_controls", "PC CONTROLS", "#66E0FF", 18, sp_top);
+}
+
+static void update_pc_subscreen_labels(uint8_t *mem, uint32_t fx, int is_igm, uint32_t sp_top) {
+    char label[128], banner[160];
+
+    controls_format_device_status(label, sizeof(label));
+    snprintf(banner, sizeof(banner), "PC CONTROLS | %.18s", label);
+    set_pc_button_label(mem, fx, is_igm, "pc_hdr_status", banner, "#FFCC00", 14, sp_top);
+    set_pc_button_label(mem, fx, is_igm, "pc_btn_back", "BACK", "#FFFFFF", 17, sp_top);
+
+    for (unsigned i = 0; i < PC_BTN_COUNT; i++) {
+        char inst[32];
+        snprintf(inst, sizeof(inst), "pc_btn_%u", i);
+        int capturing = (i < PC_ACT_COUNT && controls_capturing_action() == (int)i);
+        if (i < PC_ACT_COUNT) {
+            controls_format_button_label((PcAction)i, label, sizeof(label));
+        } else if (i == 7u) {
+            snprintf(label, sizeof(label), "AUTO-ACCEL: %s", controls_get_auto_accel() ? "ON" : "OFF");
+        } else if (i == 8u) {
+            snprintf(label, sizeof(label), "ANALOG DEADZONE: %d%%", controls_get_deadzone());
+        } else {
+            snprintf(label, sizeof(label), "RESET TO DEFAULTS");
+        }
+        set_pc_button_label(mem, fx, is_igm, inst, label,
+                            capturing ? "#FFCC00" : "#FFFFFF", capturing ? 15 : 16, sp_top);
+    }
+}
+
+static void open_pc_subscreen(uint8_t *mem, uint32_t fx, int is_igm, uint32_t sp_top) {
+    g_pc_subscreen = 1;
+    g_pc_open_frames = 0;
+    size_t n_nodes = sizeof(k_stock_ctrl_nodes) / sizeof(k_stock_ctrl_nodes[0]);
+    for (size_t i = 0; i < n_nodes; i++) {
+        g_stock_ctrl_vis[i] = rfx_is_visible(mem, fx, k_stock_ctrl_nodes[i], sp_top) ? 1u : 0u;
+        rfx_set_visible(mem, fx, k_stock_ctrl_nodes[i], 0, sp_top);
+    }
+
+    double hdr_cx = is_igm ? 365.0 : 290.0;
+    double hdr_w  = is_igm ? 460.0 : 660.0;
+    attach_pc_button(mem, fx, is_igm, "pc_hdr_status", 238.0, hdr_cx, -4.0, hdr_w, 66.0,
+                     0u, sp_top);
+    rfx_set_visible(mem, fx, "_root.menu_controls.component_controls.pc_hdr_status", 1, sp_top);
+    rfx_set_bool(mem, fx, "_root.menu_controls.component_controls.pc_hdr_status", "disabled", 1, sp_top);
+
+    attach_pc_button(mem, fx, is_igm, "pc_btn_back", 240.0, 750.0, -4.0, 185.0, 66.0,
+                     STUB_PC_BACK_BTN, sp_top);
+    rfx_set_visible(mem, fx, "_root.menu_controls.component_controls.pc_btn_back", 1, sp_top);
+
+    for (unsigned i = 0; i < PC_BTN_COUNT; i++) {
+        char inst[32], p_btn[128];
+        snprintf(inst, sizeof(inst), "pc_btn_%u", i);
+        snprintf(p_btn, sizeof(p_btn), "_root.menu_controls.component_controls.%s", inst);
+        int col = (int)(i & 1u);
+        int row = (int)(i >> 1u);
+        double cx = col ? 515.0 : 95.0;
+        double cy = 68.0 + (double)row * 82.0;
+        attach_pc_button(mem, fx, is_igm, inst, 200.0 + (double)i, cx, cy, 385.0, 72.0,
+                         STUB_PC_BTN_BASE + i * 4u, sp_top);
+        rfx_set_visible(mem, fx, p_btn, 1, sp_top);
+    }
+    update_pc_subscreen_labels(mem, fx, is_igm, sp_top);
+}
+
+static void close_pc_subscreen(uint8_t *mem, uint32_t fx, int is_igm, uint32_t sp_top) {
+    controls_cancel_capture();
+    g_pc_subscreen = 0;
+    g_pc_open_frames = 0;
+    g_ctrl_frames = 0;
+
+    rfx_set_visible(mem, fx, "_root.menu_controls.component_controls.pc_hdr_status", 0, sp_top);
+    rfx_set_visible(mem, fx, "_root.menu_controls.component_controls.pc_btn_back", 0, sp_top);
+    for (unsigned i = 0; i < PC_BTN_COUNT; i++) {
+        char p_btn[128];
+        snprintf(p_btn, sizeof(p_btn), "_root.menu_controls.component_controls.pc_btn_%u", i);
+        rfx_set_visible(mem, fx, p_btn, 0, sp_top);
+    }
+
+    size_t n_nodes = sizeof(k_stock_ctrl_nodes) / sizeof(k_stock_ctrl_nodes[0]);
+    for (size_t i = 0; i < n_nodes; i++) {
+        rfx_set_visible(mem, fx, k_stock_ctrl_nodes[i], g_stock_ctrl_vis[i] ? 1 : 0, sp_top);
+    }
+    if (rfx_is_visible(mem, fx, "_root.menu_controls", sp_top)) {
+        ensure_entry_button(mem, fx, is_igm, sp_top);
+    }
+}
+
+static void tick_pc_controls_ui(Cpu *c, uint8_t *mem) {
+    uint32_t sp_top = ((c->sp & ~7u) - 0x400u);
+    int is_igm = 0;
+    uint32_t fx = find_controls_fx(mem, sp_top, &is_igm);
+    if (!fx) {
+        if (g_pc_subscreen) {
+            controls_cancel_capture();
+            g_pc_subscreen = 0;
+        }
+        g_was_ctrl_vis = 0;
+        g_ctrl_frames = 0;
+        g_last_fx = 0;
+        return;
+    }
+
+    int vis = rfx_is_visible(mem, fx, "_root.menu_controls", sp_top);
+    if (vis && rfx_find(mem, fx, "_root.menu_controls.component_controls", sp_top)) {
+        g_last_fx = fx;
+        if (g_pc_subscreen) {
+            int cap_now = controls_capturing_action();
+            int pad_now = controls_gamepad_connected();
+            if (g_pc_open_frames == 2 || g_pc_open_frames == 6) {
+                /* Re-apply after Gameloft SimpleButton DoInitAction finishes frame-1 setup */
+                update_pc_subscreen_labels(mem, fx, is_igm, sp_top);
+            } else if (controls_consume_ui_dirty() || cap_now != g_prev_cap_act || pad_now != g_prev_pad_conn) {
+                if (g_prev_cap_act >= 0 && cap_now < 0) {
+                    play_flash_sfx(mem, fx, "SFX_MENU_CONFIRM_2", sp_top);
+                }
+                update_pc_subscreen_labels(mem, fx, is_igm, sp_top);
+            }
+            g_prev_cap_act = cap_now;
+            g_prev_pad_conn = pad_now;
+            g_pc_open_frames++;
+        } else {
+            if (!g_was_ctrl_vis || g_ctrl_frames == 4 || g_ctrl_frames == 12) {
+                ensure_entry_button(mem, fx, is_igm, sp_top);
+            }
+            g_ctrl_frames++;
+        }
+    } else {
+        if (g_was_ctrl_vis && g_pc_subscreen) {
+            close_pc_subscreen(mem, fx, is_igm, sp_top);
+        }
+        controls_cancel_capture();
+        g_pc_subscreen = 0;
+        g_ctrl_frames = 0;
+        g_pc_open_frames = 0;
+        g_prev_cap_act = -1;
+    }
+    g_was_ctrl_vis = vis;
+}
+
 static uint32_t g_hook_bitmap[0x10000u / 32u];
 static int g_hook_ready = 0;
 
 static void hook_init(void) {
     static const uint32_t addrs[] = {
-        FN_GET_IMEI, FN_IS_LOWRES_PLAT, FN_IS_LOWRES_SCREEN,
-        FN_CALC_OVERLAY, FN_IS_USING_LOWRES_TX, FN_VOX_INIT_OSL, FN_VOX_INIT_AT,
+        FN_GET_IMEI, FN_CUST_CTRL_EV, FN_GP_OPT_SETDATA, FN_GP_OPT_INIT, FN_GP_OPT_FROM_FLASH,
+        FN_IS_LOWRES_PLAT, FN_IS_LOWRES_SCREEN,
+        FN_CALC_OVERLAY, FN_SWFMGR_UPDATE, FN_CAR_INIT_SETTINGS, FN_IS_USING_LOWRES_TX,
+        FN_RFX_PRINTF, FN_VOX_INIT_OSL, FN_VOX_INIT_AT,
         FN_PRINTER_LOG1, FN_PRINTER_LOG, FN_INIT_LICENSE, FN_VALIDATE_LICENSE,
+        STUB_PC_OPEN_BTN
     };
     for (size_t i = 0; i < sizeof(addrs) / sizeof(addrs[0]); i++) {
         uint32_t p = addrs[i] >> 16;
@@ -153,6 +705,105 @@ int call_override(Cpu *c, uint8_t *mem, uint32_t target) {
     uint32_t page = target >> 16;
     if (page >= 0x10000u || !(g_hook_bitmap[page >> 5] & (1u << (page & 31u)))) {
         return 0;
+    }
+
+    if (target == STUB_PC_OPEN_BTN) {
+        uint32_t sp_top = ((c->sp & ~7u) - 0x400u);
+        int is_igm = 0;
+        uint32_t fx = find_controls_fx(mem, sp_top, &is_igm);
+        if (fx) {
+            play_flash_sfx(mem, fx, "SFX_MENU_CONFIRM_2", sp_top);
+            open_pc_subscreen(mem, fx, is_igm, sp_top);
+        }
+        return 1;
+    }
+
+    if (target == STUB_PC_BACK_BTN) {
+        uint32_t sp_top = ((c->sp & ~7u) - 0x400u);
+        int is_igm = 0;
+        uint32_t fx = find_controls_fx(mem, sp_top, &is_igm);
+        if (fx) {
+            play_flash_sfx(mem, fx, "SFX_MENU_BACK", sp_top);
+            close_pc_subscreen(mem, fx, is_igm, sp_top);
+        }
+        return 1;
+    }
+
+    if (target >= STUB_PC_BTN_BASE && target < STUB_PC_BTN_END) {
+        unsigned idx = (target - STUB_PC_BTN_BASE) / 4u;
+        uint32_t sp_top = ((c->sp & ~7u) - 0x400u);
+        int is_igm = 0;
+        uint32_t fx = find_controls_fx(mem, sp_top, &is_igm);
+        if (idx < PC_ACT_COUNT) {
+            if (fx) play_flash_sfx(mem, fx, "SFX_MENU_CONFIRM_2", sp_top);
+            controls_begin_capture((PcAction)idx);
+            g_prev_cap_act = (int)idx;
+        } else if (idx == 7u) {
+            controls_cancel_capture();
+            if (fx) play_flash_sfx(mem, fx, "SFX_MENU_OPTION_BROWSE_1", sp_top);
+            controls_set_auto_accel(!controls_get_auto_accel());
+        } else if (idx == 8u) {
+            controls_cancel_capture();
+            if (fx) play_flash_sfx(mem, fx, "SFX_MENU_OPTION_BROWSE_1", sp_top);
+            controls_cycle_deadzone();
+        } else if (idx == 9u) {
+            controls_cancel_capture();
+            if (fx) play_flash_sfx(mem, fx, "SFX_MENU_CONFIRM_2", sp_top);
+            controls_reset_defaults();
+            controls_save();
+        }
+        if (fx && g_pc_subscreen) update_pc_subscreen_labels(mem, fx, is_igm, sp_top);
+        return 1;
+    }
+
+    if (target == FN_SWFMGR_UPDATE) {
+        call_original_target(c, mem, target);
+        tick_pc_controls_ui(c, mem);
+        return 1;
+    }
+
+    if (target == FN_GP_OPT_INIT || target == FN_GP_OPT_SETDATA ||
+        target == FN_GP_OPT_FROM_FLASH || target == FN_CUST_CTRL_EV) {
+        call_original_target(c, mem, target);
+        g_ctrl_frames = 0;
+        return 1;
+    }
+
+    if (target == FN_CAR_INIT_SETTINGS) {
+        uint32_t settings = c->r0;
+        call_original_target(c, mem, target);
+        if (ok_ptr(settings, 0x24u)) {
+            mem[settings + 0x20u] = controls_get_auto_accel() ? 1u : 0u;
+        }
+        return 1;
+    }
+
+    if (target == FN_RFX_PRINTF) {
+        if (getenv("ASPHALT6_TRACE_SWF")) {
+            const char *fmt = (c->r0 && guest_ok(c->r0, 1u)) ? (const char *)(mem + c->r0) : "";
+            uint32_t args[8];
+            args[0] = c->r1; args[1] = c->r2; args[2] = c->r3;
+            for (int k = 3; k < 8; k++) {
+                args[k] = guest_ok(c->sp + (uint32_t)(k - 3) * 4u, 4u) ? ld4(mem, c->sp + (uint32_t)(k - 3) * 4u) : 0u;
+            }
+            int ai = 0;
+            for (const char *p = fmt; *p; p++) {
+                if (*p == '%' && p[1]) {
+                    p++;
+                    if (*p == '%') { fputc('%', stderr); continue; }
+                    while (*p == '-' || *p == '+' || *p == '0' || (*p >= '1' && *p <= '9') || *p == '.') p++;
+                    uint32_t v = (ai < 8) ? args[ai++] : 0u;
+                    if (*p == 's') fputs((v && guest_ok(v, 1u)) ? (const char *)(mem + v) : "(null)", stderr);
+                    else if (*p == 'd' || *p == 'i') fprintf(stderr, "%d", (int32_t)v);
+                    else if (*p == 'u') fprintf(stderr, "%u", v);
+                    else if (*p == 'x' || *p == 'p') fprintf(stderr, "0x%x", v);
+                    else fputc(*p, stderr);
+                } else {
+                    fputc(*p, stderr);
+                }
+            }
+        }
+        return 1;
     }
 
     if (target == FN_IS_LOWRES_PLAT || target == FN_IS_LOWRES_SCREEN || target == FN_IS_USING_LOWRES_TX) {
@@ -196,7 +847,6 @@ int call_override(Cpu *c, uint8_t *mem, uint32_t target) {
         if (fr < 0) fr = 0; else if (fr > 255) fr = 255;
         if (fg < 0) fg = 0; else if (fg > 255) fg = 255;
         if (fb < 0) fb = 0; else if (fb > 255) fb = 255;
-        /* Call guest premultiply flag helper or match premul when flag != 0 */
         Cpu s = *c;
         s.lr = 0xDEADBEE0u;
         call_target(&s, mem, 0x438fd4u);
@@ -205,7 +855,7 @@ int call_override(Cpu *c, uint8_t *mem, uint32_t target) {
             fg = (fg * in_a) / 255;
             fb = (fb * in_a) / 255;
         }
-        /* Output GL_RGBA little-endian: R in bits 0..7, G in 8..15, B in 16..23, A in 24..31 */
+        /* Output GL_RGBA little-endian: R in bits 0..7, G in bits 8..15, B in bits 16..23, A in bits 24..31 */
         c->r0 = (uint32_t)fr | ((uint32_t)fg << 8) | ((uint32_t)fb << 16) | ((uint32_t)in_a << 24);
         return 1;
     }
