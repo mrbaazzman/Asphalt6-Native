@@ -79,6 +79,7 @@ typedef DWORD (WINAPI *PFN_XInputGetState)(DWORD, XINPUT_STATE_A6 *);
 #define XGP_A          0x1000
 #define XGP_B          0x2000
 #define XGP_X          0x4000
+#define XGP_Y          0x8000
 
 static HMODULE g_egl_module = NULL;
 static HMODULE g_xinput_module = NULL;
@@ -167,14 +168,16 @@ static void queue_pointer(int px, int py, int down) {
     }
 }
 
-/* Map Windows VK_* to Linux/Gameloft keycodes used by notifyKeyPressed (0x42b5d8):
- *   0x67 (103) = UP     (Menu Up / Manual Accelerate)
+/* Map Windows VK_* to Linux/Gameloft keycodes used by notifyKeyPressed (0x42b5d8)
+ * and notifyKeyReleased (0x42bfd8):
+ *   0x67 (103) = UP     (Menu Up / Accelerate)
  *   0x6c (108) = DOWN   (Menu Down / Brake & Drift)
  *   0x69 (105) = LEFT   (Menu Prev / Steer Left)
  *   0x6a (106) = RIGHT  (Menu Next / Steer Right)
  *   0x130(304) = BTN_A  (Enter / UI Confirm)
- *   0x137(311) = BTN_TR (Space / Shift -> Nitro)
- *   4          = Android BACK (Esc / Backspace -> Pause / Back)
+ *   0x134(308) = BTN_Y  (C / V / Gamepad Y -> Cycle Camera)
+ *   0x137(311) = BTN_TR (Space / Shift / N -> Nitro)
+ *   4          = BACK   (Esc / Backspace / P -> Pause / Back)
  */
 static int vk_to_android(WPARAM vk) {
     switch (vk) {
@@ -188,9 +191,13 @@ static int vk_to_android(WPARAM vk) {
     case 'D':        return 0x6a;
     case VK_RETURN:  return 0x130;
     case VK_SPACE:
-    case VK_SHIFT:   return 0x137;
+    case VK_SHIFT:
+    case 'N':        return 0x137;
+    case 'C':
+    case 'V':        return 0x134;
     case VK_ESCAPE:
-    case VK_BACK:    return 4;
+    case VK_BACK:
+    case 'P':        return 4;
     default:         return 0;
     }
 }
@@ -536,6 +543,7 @@ static void poll_xinput(void) {
         if (g_gp_prev_btns & XGP_DPAD_RIGHT) queue_key_src(0x6a, 0, 1);
         if (g_gp_prev_btns & XGP_A)          queue_key_src(0x130, 0, 1);
         if (g_gp_prev_btns & (XGP_X | XGP_RB)) queue_key_src(0x137, 0, 1);
+        if (g_gp_prev_btns & XGP_Y)          queue_key_src(0x134, 0, 1);
         if (g_gp_prev_btns & (XGP_START | XGP_BACK)) queue_key_src(4, 0, 1);
         if (g_gp_prev_ls_dir == -1) queue_key_src(0x69, 0, 2);
         if (g_gp_prev_ls_dir ==  1) queue_key_src(0x6a, 0, 2);
@@ -564,6 +572,7 @@ static void poll_xinput(void) {
         int nd = ((b & (XGP_X | XGP_RB)) != 0);
         queue_key_src(0x137, nd, 1);
     }
+    if (changed & XGP_Y) queue_key_src(0x134, (b & XGP_Y) != 0, 1);
     if (changed & (XGP_START | XGP_BACK)) {
         queue_key_src(4, (b & (XGP_START | XGP_BACK)) != 0, 1);
     }

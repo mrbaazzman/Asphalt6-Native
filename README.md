@@ -53,14 +53,16 @@ Run the game:
   - **W / Up Arrow**: Menu Up / Accelerate (manual schemes)
   - **S / Down Arrow**: Menu Down / Brake & Drift (all schemes)
   - **A / Left Arrow**, **D / Right Arrow**: Menu Left/Right / Smooth Progressive Steering
-  - **Space / Shift**: Nitro boost (all schemes)
+  - **Space / Shift / N**: Nitro boost (all schemes)
+  - **C / V**: Cycle camera view (in-race)
   - **Enter**: Confirm menu selection
-  - **Esc / Backspace**: Pause / Back
+  - **Esc / Backspace / P**: Pause / Back
 - **XInput / Xbox Controller**:
   - **Left Stick / D-Pad**: Analog Steering / Menu Navigation
   - **RT**: Accelerate (manual schemes)
   - **LT / B**: Brake & Drift (in-race); **B**: Back (menus)
   - **A / X / RB**: Nitro boost (in-race); **A**: Confirm (menus)
+  - **Y**: Cycle camera view (in-race)
   - **Start / Back**: Pause / Back
 
 ## Runtime Environment Variables
