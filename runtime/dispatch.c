@@ -101,6 +101,9 @@ DEF_OV_WRAP(60cc60)
 DEF_OV_WRAP(65e794)
 DEF_OV_WRAP(6cead8)
 DEF_OV_WRAP(727a54)
+DEF_OV_WRAP(682328)
+DEF_OV_WRAP(6cfa90)
+DEF_OV_WRAP(a0f774)
 
 void call_original_target(Cpu *c, uint8_t *mem, uint32_t target) {
     FnPtr fn = lookup_fn_bsearch(target & ~1u);
@@ -140,6 +143,9 @@ static void install_overrides(void) {
     INSTALL_OV(65e794);
     INSTALL_OV(6cead8);
     INSTALL_OV(727a54);
+    INSTALL_OV(682328);
+    INSTALL_OV(6cfa90);
+    INSTALL_OV(a0f774);
 #undef INSTALL_OV
 }
 #endif

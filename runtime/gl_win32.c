@@ -324,6 +324,14 @@ typedef void (__stdcall *PFN_ctexsub2d)(GLenum, GLint, GLint, GLint, GLsizei, GL
         (void)m; \
         GLint vx = (GLint)c->r0, vy = (GLint)c->r1; \
         GLsizei vw = (GLsizei)c->r2, vh = (GLsizei)c->r3; \
+        if (g_in_postfx_predraw > 0 && strcmp(#fn, "glViewport") == 0 && vx == 0 && vy == 0 && vw > 0 && vh > 0) { \
+            int dw = resolution_width(), dh = resolution_height(); \
+            int pw = platform_width(), ph = platform_height(); \
+            if ((dw > 0 && dh > 0 && vw * 2 * dh >= (vh - 1) * dw && vw * 2 * dh <= (vh + 1) * dw) || \
+                (pw > 0 && ph > 0 && vw * 2 == pw && vh == ph)) { \
+                vw *= 2; \
+            } \
+        } \
         if (g_bound_fbo == 0u) { \
             if (strcmp(#fn, "glViewport") == 0) { \
                 g_last_vp[0] = vx; g_last_vp[1] = vy; g_last_vp[2] = vw; g_last_vp[3] = vh; \
@@ -358,16 +366,47 @@ GL_NOP(glShadeModel)
 GL_NOP(glMatrixMode)
 GL_NOP(glLoadIdentity)
 
-GL_U1(glClear)
+static PFN_void_u1 p_glClear = NULL;
+static PFN_void_u1 p_glClearStencil = NULL;
+
+int g_in_postfx_predraw = 0;
+static GLint g_saved_clear_stencil = 0;
+
 GL_U1(glEnable)
 GL_U1(glDisable)
+GL_U1(glDepthMask)
+GL_U1(glDepthFunc)
+GL_U1(glUseProgram)
+GL_U2(glBlendFunc)
+GL_U3(glStencilFunc)
+GL_U3(glStencilOp)
+
+static void glw_glClear(Cpu *c, uint8_t *m) {
+    (void)m;
+    GLuint mask = c->r0;
+    int changed_stencil = 0;
+    if ((mask & 0x100u) && !(mask & 0x400u)) {
+        /* CustomSceneManager only passes GL_DEPTH_BUFFER_BIT; clear stencil to 127 so
+         * ShadowMorphingMeshSceneNode (Ref=127) renders crisp player stencil shadows. */
+        if (p_glClearStencil && g_saved_clear_stencil != 127) {
+            p_glClearStencil(127);
+            changed_stencil = 1;
+        }
+        mask |= 0x400u;
+    }
+    if (p_glClear) p_glClear(mask);
+    if (changed_stencil && p_glClearStencil) {
+        p_glClearStencil((GLuint)g_saved_clear_stencil);
+    }
+}
+static void glw_glClearStencil(Cpu *c, uint8_t *m) {
+    (void)m;
+    g_saved_clear_stencil = (GLint)c->r0;
+    if (p_glClearStencil) p_glClearStencil(c->r0);
+}
 GL_U1(glCullFace)
 GL_U1(glFrontFace)
-GL_U1(glDepthFunc)
-GL_U1(glDepthMask)
-GL_U1(glClearStencil)
 GL_U1(glStencilMask)
-GL_U1(glUseProgram)
 GL_U1(glEnableVertexAttribArray)
 GL_U1(glDisableVertexAttribArray)
 GL_U1(glCompileShader)
@@ -379,14 +418,10 @@ GL_U1(glBlendEquation)
 
 GL_U2(glBindBuffer)
 GL_U2(glBindRenderbuffer)
-GL_U2(glBlendFunc)
 GL_U2(glAttachShader)
 GL_U2(glPixelStorei)
 GL_U2(glHint)
 GL_U2(glUniform1i)
-
-GL_U3(glStencilFunc)
-GL_U3(glStencilOp)
 
 GL_U4(glRenderbufferStorage)
 GL_U4(glFramebufferRenderbuffer)
@@ -566,8 +601,15 @@ static void glw_glBindFramebuffer(Cpu *c, uint8_t *m) {
         sync_rect_state(g_bound_fbo == 0u);
     }
 }
-static void glw_glUniform1f(Cpu *c, uint8_t *m) { (void)m; if (p_glUniform1f) p_glUniform1f((GLint)c->r0, f32(c->r1)); }
-static void glw_glDrawArrays(Cpu *c, uint8_t *m) { (void)m; g_gl_draws++; if (p_glDrawArrays) p_glDrawArrays(c->r0, c->r1, c->r2); }
+static void glw_glUniform1f(Cpu *c, uint8_t *m) {
+    (void)m;
+    if (p_glUniform1f) p_glUniform1f((GLint)c->r0, f32(c->r1));
+}
+static void glw_glDrawArrays(Cpu *c, uint8_t *m) {
+    (void)m;
+    g_gl_draws++;
+    if (p_glDrawArrays) p_glDrawArrays(c->r0, c->r1, c->r2);
+}
 static void glw_glTexParameterf(Cpu *c, uint8_t *m) { (void)m; if (p_glTexParameterf) p_glTexParameterf(c->r0, c->r1, f32(c->r2)); }
 
 static void glw_glDrawElements(Cpu *c, uint8_t *mem) {
@@ -634,7 +676,11 @@ static void glw_glTexParameteri(Cpu *c, uint8_t *m) {
             meta->is_pot && meta->w >= 16 && meta->h >= 16) {
             if (meta->levels <= 1 && !meta->mip_generated && meta->can_gen_mip && p_glGenerateMipmap) {
                 p_glGenerateMipmap(0x0DE1u);
-                meta->mip_generated = 1;
+                if (!p_glGetError || p_glGetError() == 0u) {
+                    meta->mip_generated = 1;
+                } else {
+                    meta->can_gen_mip = 0;
+                }
             }
             if ((param == 0x2601 || param == 0x2701 || param == 0x2702) &&
                 (meta->levels > 1 || meta->mip_generated)) {
@@ -788,12 +834,13 @@ static void glw_glTexImage2D(Cpu *c, uint8_t *mem) {
             GLint level = (GLint)c->r1;
             int w = (int)c->r3, h = (int)sp32(c, mem, 0);
             if (level == 0) {
+                GLenum fmt = sp32(c, mem, 2), typ = sp32(c, mem, 3);
                 meta->w = (w > 0 && w <= 65535) ? (uint16_t)w : 0;
                 meta->h = (h > 0 && h <= 65535) ? (uint16_t)h : 0;
                 meta->is_pot = (uint8_t)is_pow2_dim(w) && (uint8_t)is_pow2_dim(h);
                 meta->levels = 1;
                 meta->mip_generated = 0;
-                meta->can_gen_mip = (px != 0) ? 1u : 0u;
+                meta->can_gen_mip = (px != 0 && (fmt == 0x1908u || fmt == 0x1907u) && typ == 0x1401u) ? 1u : 0u;
                 if (px == 0) meta->is_fbo = 1;
                 if (meta->can_gen_mip && !meta->is_fbo) apply_tex_aniso_if_needed(0x0DE1u);
             } else if (meta->levels < 16) {

@@ -81,7 +81,13 @@ static uint8_t   g_vk_down[256];
 static uint8_t   g_vk_pulsed[256];
 static uint8_t   g_race_act_down[PC_ACT_COUNT];
 static uint8_t   g_menu_vk_nav_down[6];   /* Up, Down, Left, Right, Enter, Esc/Back */
-static uint8_t   g_menu_pad_nav_down[7];  /* Up, Down, Left, Right, A(Confirm), B(Back), Start */
+static uint8_t   g_menu_pad_nav_down[6];  /* Up, Down, Left, Right, Confirm(A), Back(B|Start) */
+static uint8_t   g_wait_rel_race_pause = 0;
+static uint8_t   g_wait_rel_menu_pad_back = 0;
+static uint8_t   g_wait_rel_menu_kb_back = 0;
+static uint32_t  g_last_pause_ms = 0;
+static uint8_t   g_have_pause_ts = 0;
+static int       g_prev_in_race = 0;
 static float     g_steer_smooth = 0.0f;
 
 /* Interactive capture state */
@@ -977,6 +983,14 @@ static void emit_discrete_action(PcAction act, int is_down, uint32_t act_obj) {
 void controls_clear_pressed_states(void) {
     memset(g_vk_down, 0, sizeof(g_vk_down));
     memset(g_vk_pulsed, 0, sizeof(g_vk_pulsed));
+    memset(g_race_act_down, 0, sizeof(g_race_act_down));
+    memset(g_menu_vk_nav_down, 0, sizeof(g_menu_vk_nav_down));
+    memset(g_menu_pad_nav_down, 0, sizeof(g_menu_pad_nav_down));
+    g_wait_rel_race_pause = 0;
+    g_wait_rel_menu_pad_back = 0;
+    g_wait_rel_menu_kb_back = 0;
+    g_have_pause_ts = 0;
+    g_prev_in_race = 0;
     g_steer_smooth = 0.0f;
 }
 
@@ -1014,17 +1028,29 @@ static void eval_menu_pad_nav(const PadSnapshot *snap, int out[7]) {
     }
 }
 
-void controls_poll(int in_race, int is_tilt_scheme, uint32_t act_obj, int menu_open) {
-    PadSnapshot snap;
-    sample_pad(&snap);
+/*
+ * Poll all control channels against an explicit PadSnapshot + millisecond timestamp.
+ * Separating this from Win32 polling lets both production code and unit tests
+ * verify single-press Pause/Back debouncing across in_race <-> !in_race transitions.
+ */
+static void controls_poll_state(int in_race, int is_tilt_scheme, uint32_t act_obj,
+                                int menu_open, const PadSnapshot *snap, uint32_t now_ms) {
     float dz = (float)g_deadzone / 100.0f;
 
-    if (g_capture_act >= 0) {
-        poll_pad_capture(&snap);
+    int raw_pad[7];
+    if (g_capture_act < 0) {
+        eval_menu_pad_nav(snap, raw_pad);
+    } else {
+        memset(raw_pad, 0, sizeof(raw_pad));
     }
+    int hw_pad_back = (raw_pad[5] || raw_pad[6]) ? 1 : 0;
+    int hw_kb_back = (g_capture_act < 0)
+        ? (key_active_or_pulsed(VK_ESCAPE) || key_active_or_pulsed(VK_BACK) || key_active_or_pulsed('P'))
+        : 0;
+    int raw_race_pause = (g_capture_act < 0 && action_strength(PC_ACT_PAUSE, snap, dz) > 0.50f) ? 1 : 0;
 
-    static int prev_in_race = 0;
-    if (prev_in_race && !in_race) {
+    if (g_prev_in_race && !in_race) {
+        int was_pause_down = g_race_act_down[PC_ACT_PAUSE];
         for (int i = 0; i < PC_ACT_COUNT; i++) {
             if (g_race_act_down[i]) {
                 emit_discrete_action((PcAction)i, 0, act_obj);
@@ -1032,7 +1058,27 @@ void controls_poll(int in_race, int is_tilt_scheme, uint32_t act_obj, int menu_o
             }
         }
         g_steer_smooth = 0.0f;
+        /* Require physical release + cooldown before held Pause/Back triggers menu Back. */
+        if (hw_pad_back) g_wait_rel_menu_pad_back = 1;
+        if (hw_kb_back)  g_wait_rel_menu_kb_back = 1;
+        if (was_pause_down || hw_pad_back || hw_kb_back) {
+            g_last_pause_ms = now_ms;
+            g_have_pause_ts = 1;
+        }
+    } else if (!g_prev_in_race && in_race) {
+        /* Require physical release + cooldown before held Pause/Back triggers in-race pause again. */
+        if (raw_race_pause) g_wait_rel_race_pause = 1;
+        if (raw_race_pause || g_menu_pad_nav_down[5] || g_menu_vk_nav_down[5]) {
+            g_last_pause_ms = now_ms;
+            g_have_pause_ts = 1;
+        }
     }
+
+    if (!hw_pad_back)    g_wait_rel_menu_pad_back = 0;
+    if (!hw_kb_back)     g_wait_rel_menu_kb_back = 0;
+    if (!raw_race_pause) g_wait_rel_race_pause = 0;
+
+    int in_pause_cooldown = (g_have_pause_ts && (uint32_t)(now_ms - g_last_pause_ms) < 200u) ? 1 : 0;
 
     /* Menu navigation when not actively racing (and not capturing a keybind). */
     int kb_menu_nav[6] = {
@@ -1041,44 +1087,63 @@ void controls_poll(int in_race, int is_tilt_scheme, uint32_t act_obj, int menu_o
         (!in_race && g_capture_act < 0) ? key_active_or_pulsed(VK_LEFT) : 0,
         (!in_race && g_capture_act < 0) ? key_active_or_pulsed(VK_RIGHT) : 0,
         (!in_race && g_capture_act < 0) ? key_active_or_pulsed(VK_RETURN) : 0,
-        (!in_race && g_capture_act < 0) ? (key_active_or_pulsed(VK_ESCAPE) || key_active_or_pulsed(VK_BACK) || key_active_or_pulsed('P')) : 0
+        0
     };
+    if (!in_race && hw_kb_back) {
+        if (g_menu_vk_nav_down[5] || (!g_wait_rel_menu_kb_back && !in_pause_cooldown)) {
+            kb_menu_nav[5] = 1;
+        }
+    }
     static const int k_menu_kb_codes[6] = {
         GKEY_DPAD_UP, GKEY_DPAD_DOWN, GKEY_DPAD_LEFT, GKEY_DPAD_RIGHT, GKEY_CONFIRM, GKEY_BACK
     };
     for (int i = 0; i < 6; i++) {
         if (kb_menu_nav[i] != (int)g_menu_vk_nav_down[i]) {
             g_menu_vk_nav_down[i] = (uint8_t)kb_menu_nav[i];
+            if (i == 5 && kb_menu_nav[i]) {
+                g_last_pause_ms = now_ms;
+                g_have_pause_ts = 1;
+                in_pause_cooldown = 1;
+            }
             controls_emit_guest_key(k_menu_kb_codes[i], kb_menu_nav[i]);
         }
     }
 
-    int pad_menu_nav[7];
-    if (!in_race && menu_open) {
-        eval_menu_pad_nav(&snap, pad_menu_nav);
+    int pad_menu_nav[6];
+    if (!in_race && menu_open && g_capture_act < 0) {
+        for (int i = 0; i < 5; i++) pad_menu_nav[i] = raw_pad[i];
+        pad_menu_nav[5] = 0;
+        if (hw_pad_back) {
+            if (g_menu_pad_nav_down[5] || (!g_wait_rel_menu_pad_back && !in_pause_cooldown)) {
+                pad_menu_nav[5] = 1;
+            }
+        }
     } else {
         memset(pad_menu_nav, 0, sizeof(pad_menu_nav));
     }
-    static const int k_menu_pad_codes[7] = {
-        GKEY_DPAD_UP, GKEY_DPAD_DOWN, GKEY_DPAD_LEFT, GKEY_DPAD_RIGHT,
-        GKEY_CONFIRM, GKEY_BACK, GKEY_BACK
+    static const int k_menu_pad_codes[6] = {
+        GKEY_DPAD_UP, GKEY_DPAD_DOWN, GKEY_DPAD_LEFT, GKEY_DPAD_RIGHT, GKEY_CONFIRM, GKEY_BACK
     };
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 6; i++) {
         if (pad_menu_nav[i] != (int)g_menu_pad_nav_down[i]) {
             g_menu_pad_nav_down[i] = (uint8_t)pad_menu_nav[i];
+            if (i == 5 && pad_menu_nav[i]) {
+                g_last_pause_ms = now_ms;
+                g_have_pause_ts = 1;
+                in_pause_cooldown = 1;
+            }
             controls_emit_guest_key(k_menu_pad_codes[i], pad_menu_nav[i]);
         }
     }
 
     if (in_race && g_capture_act < 0 && act_obj) {
         /* 1. Discrete race buttons */
-        float gas_v   = g_auto_accel ? 1.0f : action_strength(PC_ACT_THROTTLE, &snap, dz);
-        float brake_v = action_strength(PC_ACT_BRAKE, &snap, dz);
-        float nitro_v = action_strength(PC_ACT_NITRO, &snap, dz);
-        float left_v  = action_strength(PC_ACT_STEER_LEFT, &snap, dz);
-        float right_v = action_strength(PC_ACT_STEER_RIGHT, &snap, dz);
-        float cam_v   = action_strength(PC_ACT_CAMERA, &snap, dz);
-        float pause_v = action_strength(PC_ACT_PAUSE, &snap, dz);
+        float gas_v   = g_auto_accel ? 1.0f : action_strength(PC_ACT_THROTTLE, snap, dz);
+        float brake_v = action_strength(PC_ACT_BRAKE, snap, dz);
+        float nitro_v = action_strength(PC_ACT_NITRO, snap, dz);
+        float left_v  = action_strength(PC_ACT_STEER_LEFT, snap, dz);
+        float right_v = action_strength(PC_ACT_STEER_RIGHT, snap, dz);
+        float cam_v   = action_strength(PC_ACT_CAMERA, snap, dz);
 
         int want[PC_ACT_COUNT];
         want[PC_ACT_THROTTLE]    = (!g_auto_accel && gas_v > 0.05f) ? 1 : 0;
@@ -1087,11 +1152,23 @@ void controls_poll(int in_race, int is_tilt_scheme, uint32_t act_obj, int menu_o
         want[PC_ACT_STEER_RIGHT] = (!is_tilt_scheme && right_v > 0.05f && left_v  <  right_v) ? 1 : 0;
         want[PC_ACT_NITRO]       = (nitro_v > 0.05f) ? 1 : 0;
         want[PC_ACT_CAMERA]      = (cam_v   > 0.50f) ? 1 : 0;
-        want[PC_ACT_PAUSE]       = (pause_v > 0.50f) ? 1 : 0;
+        want[PC_ACT_PAUSE]       = 0;
+        if (raw_race_pause) {
+            if (g_race_act_down[PC_ACT_PAUSE] || (!g_wait_rel_race_pause && !in_pause_cooldown)) {
+                want[PC_ACT_PAUSE] = 1;
+            }
+        }
 
         for (int i = 0; i < PC_ACT_COUNT; i++) {
             if (want[i] != (int)g_race_act_down[i]) {
                 g_race_act_down[i] = (uint8_t)want[i];
+                if (i == PC_ACT_PAUSE && want[i]) {
+                    g_last_pause_ms = now_ms;
+                    g_have_pause_ts = 1;
+                    /* Also latch wait-release for menu Back until physical release if next frame pauses. */
+                    if (hw_pad_back) g_wait_rel_menu_pad_back = 1;
+                    if (hw_kb_back)  g_wait_rel_menu_kb_back = 1;
+                }
                 emit_discrete_action((PcAction)i, want[i], act_obj);
             }
         }
@@ -1106,10 +1183,21 @@ void controls_poll(int in_race, int is_tilt_scheme, uint32_t act_obj, int menu_o
             g_steer_smooth += (target_steer - g_steer_smooth) * 0.45f;
         }
         controls_emit_steer_tilt(g_steer_smooth, g_sensitivity);
-    } else if (!in_race && prev_in_race) {
+    } else if (!in_race && g_prev_in_race) {
         controls_emit_steer_tilt(0.0f, g_sensitivity);
     }
 
-    prev_in_race = in_race;
+    g_prev_in_race = in_race;
     memset(g_vk_pulsed, 0, sizeof(g_vk_pulsed));
+}
+
+void controls_poll(int in_race, int is_tilt_scheme, uint32_t act_obj, int menu_open) {
+    PadSnapshot snap;
+    sample_pad(&snap);
+
+    if (g_capture_act >= 0) {
+        poll_pad_capture(&snap);
+    }
+
+    controls_poll_state(in_race, is_tilt_scheme, act_obj, menu_open, &snap, (uint32_t)GetTickCount());
 }

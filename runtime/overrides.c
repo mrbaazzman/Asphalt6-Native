@@ -911,7 +911,8 @@ static void hook_init(void) {
         FN_POSTFX_CTOR,
         FN_RFX_PRINTF, FN_VOX_INIT_OSL, FN_VOX_INIT_AT,
         FN_PRINTER_LOG1, FN_PRINTER_LOG, FN_INIT_LICENSE, FN_VALIDATE_LICENSE,
-        STUB_PC_OPEN_BTN
+        STUB_PC_OPEN_BTN,
+        0x6cfa90u, 0x682328u, 0xa0f774u
     };
     for (size_t i = 0; i < sizeof(addrs) / sizeof(addrs[0]); i++) {
         uint32_t p = addrs[i] >> 16;
@@ -919,6 +920,9 @@ static void hook_init(void) {
     }
     g_hook_ready = 1;
 }
+
+extern int g_in_postfx_predraw;
+static int g_in_colored_render = 0;
 
 int call_override(Cpu *c, uint8_t *mem, uint32_t target) {
     if (!g_hook_ready) hook_init();
@@ -1129,6 +1133,37 @@ int call_override(Cpu *c, uint8_t *mem, uint32_t target) {
         }
         call_original_target(c, mem, target);
         return 1;
+    }
+
+    if (target == 0x6cfa90u) {
+        g_in_postfx_predraw++;
+        call_original_target(c, mem, target);
+        g_in_postfx_predraw--;
+        return 1;
+    }
+
+    if (target == 0x682328u) {
+        /* ColoredSceneNode::render overrides material DiffuseColor temporarily and restores
+         * it on exit; flush the Glitch dynamic batcher before returning so small nodes such
+         * as car ShadowPlanes do not lose their tint/draw state in a later batch. */
+        int prev = g_in_colored_render;
+        g_in_colored_render = 1;
+        call_original_target(c, mem, target);
+        g_in_colored_render = prev;
+        return 1;
+    }
+
+    if (target == 0xa0f774u) {
+        if (g_in_colored_render) {
+            uint32_t vd = c->r0;
+            call_original_target(c, mem, target);
+            Cpu fs = *c;
+            fs.r0 = vd;
+            fs.lr = 0xDEADBEE0u;
+            call_original_target(&fs, mem, 0xa0eb14u);
+            return 1;
+        }
+        return 0;
     }
 
     if (target == FN_RFX_PRINTF) {
