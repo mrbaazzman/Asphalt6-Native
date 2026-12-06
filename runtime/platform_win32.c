@@ -191,6 +191,9 @@ static LRESULT CALLBACK platform_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             ReleaseCapture();
         }
         return 0;
+    case 0x0219: /* WM_DEVICECHANGE */
+        controls_on_device_change();
+        break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         if ((lp & 0x40000000L) != 0) return 0; /* ignore auto-repeat */

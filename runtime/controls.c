@@ -55,6 +55,18 @@ static VidPid g_ig_ids[MAX_IG_IDS];
 static int g_ig_count = 0;
 static DWORD g_last_dev_scan_ms = 0;
 static int g_preferred_joy_id = -1;
+static volatile LONG g_pad_rescan_needed = 1;
+static uint8_t g_xi_present[4] = { 1, 1, 1, 1 };
+static DWORD g_last_xi_probe_ms = 0;
+
+typedef struct {
+    uint8_t  valid;
+    uint8_t  is_xi;
+    JOYCAPSA caps;
+} JoySlotCache;
+static JoySlotCache g_joy_cache[16];
+static UINT g_joy_slot_count = 0;
+static DWORD g_last_joy_scan_ms = 0;
 
 /* ---------------- Active controller snapshot ---------------- */
 typedef struct {
@@ -315,9 +327,13 @@ static int parse_hex4(const char *s, uint16_t *out) {
     return 1;
 }
 
-static void refresh_xinput_raw_ids(void) {
+void controls_on_device_change(void) {
+    InterlockedExchange(&g_pad_rescan_needed, 1);
+}
+
+static void refresh_xinput_raw_ids(int force) {
     DWORD now = GetTickCount();
-    if (g_last_dev_scan_ms != 0 && (now - g_last_dev_scan_ms) < 2000u) return;
+    if (!force && g_last_dev_scan_ms != 0 && (now - g_last_dev_scan_ms) < 5000u) return;
     g_last_dev_scan_ms = now;
     g_ig_count = 0;
 
@@ -431,16 +447,48 @@ static int joy_has_activity(const JOYINFOEX *j, const JOYCAPSA *c) {
     return 0;
 }
 
+static void refresh_joy_cache(int force) {
+    DWORD now = GetTickCount();
+    if (!force && g_last_joy_scan_ms != 0 && (now - g_last_joy_scan_ms) < 5000u) return;
+    g_last_joy_scan_ms = now;
+
+    UINT njoy = joyGetNumDevs();
+    if (njoy > 16) njoy = 16;
+    g_joy_slot_count = njoy;
+    for (UINT j = 0; j < njoy; j++) {
+        JOYCAPSA caps;
+        if (joyGetDevCapsA(j, &caps, sizeof(caps)) == JOYERR_NOERROR) {
+            g_joy_cache[j].valid = 1;
+            g_joy_cache[j].caps = caps;
+            g_joy_cache[j].is_xi = (uint8_t)is_xinput_vid_pid(caps.wMid, caps.wPid);
+        } else {
+            g_joy_cache[j].valid = 0;
+            g_joy_cache[j].is_xi = 0;
+        }
+    }
+}
+
 static void sample_pad(PadSnapshot *snap) {
     memset(snap, 0, sizeof(*snap));
     probe_xinput();
-    refresh_xinput_raw_ids();
+
+    int dev_changed = (InterlockedExchange(&g_pad_rescan_needed, 0) != 0);
+    DWORD now = GetTickCount();
+    if (dev_changed) {
+        for (int i = 0; i < 4; i++) g_xi_present[i] = 1;
+    }
+
+    int any_xi_known = (g_xi_present[0] || g_xi_present[1] || g_xi_present[2] || g_xi_present[3]);
+    int probe_missing_xi = dev_changed || (!any_xi_known && (g_last_xi_probe_ms == 0 || (now - g_last_xi_probe_ms) >= 3000u));
+    if (probe_missing_xi) g_last_xi_probe_ms = now;
 
     if (p_XInputGetState) {
         int fallback_xi = -1;
         for (int i = 0; i < 4; i++) {
+            if (!g_xi_present[i] && !probe_missing_xi) continue;
             XI_STATE st;
             if (p_XInputGetState((DWORD)i, &st) == 0) {
+                g_xi_present[i] = 1;
                 if (fallback_xi < 0) {
                     fallback_xi = i;
                     snap->xi_ok = 1;
@@ -456,13 +504,25 @@ static void sample_pad(PadSnapshot *snap) {
                     snap->xi = st.Gamepad;
                     break;
                 }
+            } else {
+                g_xi_present[i] = 0;
             }
         }
     }
 
-    /* Scan ALL WinMM joystick slots 0..15 so virtual idle devices don't shadow real pads. */
-    UINT njoy = joyGetNumDevs();
-    if (njoy > 16) njoy = 16;
+    int any_joy_cached = 0;
+    for (UINT j = 0; j < g_joy_slot_count; j++) {
+        if (g_joy_cache[j].valid && !(snap->xi_ok && g_joy_cache[j].is_xi)) {
+            any_joy_cached = 1;
+            break;
+        }
+    }
+    if (dev_changed || g_last_dev_scan_ms == 0 || (!snap->xi_ok && !any_joy_cached)) {
+        refresh_xinput_raw_ids(dev_changed);
+        refresh_joy_cache(dev_changed);
+    }
+
+    /* Poll cached WinMM joystick slots only (zero per-frame joyGetDevCapsA / RawInput scans). */
     int first_ok = -1;
     JOYINFOEX first_jie;
     JOYCAPSA first_caps;
@@ -473,10 +533,10 @@ static void sample_pad(PadSnapshot *snap) {
     JOYINFOEX pref_jie;
     JOYCAPSA pref_caps;
 
-    for (UINT j = 0; j < njoy; j++) {
-        JOYCAPSA caps;
-        if (joyGetDevCapsA(j, &caps, sizeof(caps)) != JOYERR_NOERROR) continue;
-        if (snap->xi_ok && is_xinput_vid_pid(caps.wMid, caps.wPid)) continue;
+    for (UINT j = 0; j < g_joy_slot_count; j++) {
+        if (!g_joy_cache[j].valid) continue;
+        if (snap->xi_ok && g_joy_cache[j].is_xi) continue;
+        const JOYCAPSA caps = g_joy_cache[j].caps;
         JOYINFOEX jie;
         memset(&jie, 0, sizeof(jie));
         jie.dwSize = sizeof(jie);
@@ -497,6 +557,8 @@ static void sample_pad(PadSnapshot *snap) {
                 active_jie = jie;
                 active_caps = caps;
             }
+        } else {
+            g_joy_cache[j].valid = 0;
         }
     }
 

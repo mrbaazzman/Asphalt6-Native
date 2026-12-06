@@ -925,6 +925,19 @@ extern int g_in_postfx_predraw;
 static int g_in_colored_render = 0;
 
 int call_override(Cpu *c, uint8_t *mem, uint32_t target) {
+    if (target == 0xa0f774u) {
+        if (g_in_colored_render) {
+            uint32_t vd = c->r0;
+            call_original_target(c, mem, target);
+            Cpu fs = *c;
+            fs.r0 = vd;
+            fs.lr = 0xDEADBEE0u;
+            call_original_target(&fs, mem, 0xa0eb14u);
+            return 1;
+        }
+        return 0;
+    }
+
     if (!g_hook_ready) hook_init();
     uint32_t page = target >> 16;
     if (page >= 0x10000u || !(g_hook_bitmap[page >> 5] & (1u << (page & 31u)))) {
@@ -1151,19 +1164,6 @@ int call_override(Cpu *c, uint8_t *mem, uint32_t target) {
         call_original_target(c, mem, target);
         g_in_colored_render = prev;
         return 1;
-    }
-
-    if (target == 0xa0f774u) {
-        if (g_in_colored_render) {
-            uint32_t vd = c->r0;
-            call_original_target(c, mem, target);
-            Cpu fs = *c;
-            fs.r0 = vd;
-            fs.lr = 0xDEADBEE0u;
-            call_original_target(&fs, mem, 0xa0eb14u);
-            return 1;
-        }
-        return 0;
     }
 
     if (target == FN_RFX_PRINTF) {

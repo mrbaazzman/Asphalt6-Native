@@ -64,6 +64,7 @@ void controls_format_device_status(char *buf, int cap);
 /* Win32 window keyboard hook + per-frame controller/race polling. */
 int  controls_handle_win32_key(uint16_t vk, int is_down);
 void controls_clear_pressed_states(void);
+void controls_on_device_change(void);
 void controls_poll(int in_race, int is_tilt_scheme, uint32_t act_obj, int menu_open);
 int  controls_gamepad_connected(void);
 
